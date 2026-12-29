@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Offscreen checks for opt-in login autostart and tray actions."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TMP = tempfile.TemporaryDirectory(prefix="advan-workplus-camera-tray-test-")
+os.environ["XDG_CONFIG_HOME"] = TMP.name
+os.environ["XDG_CACHE_HOME"] = str(Path(TMP.name) / "cache")
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ["ADVPW_CAMERA_NO_AUTOSTART"] = "1"
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtCore import QPoint  # noqa: E402
+
+loader = importlib.machinery.SourceFileLoader("advan_workplus_tray_test", str(ROOT / "advan_workplus_tray.py"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+tray_module = importlib.util.module_from_spec(spec)
+loader.exec_module(tray_module)
+
+
+class TraySettingsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        tray_module.AUTOSTART_FILE.unlink(missing_ok=True)
+        self.tray = tray_module.Tray(self.app)
+
+    def tearDown(self):
+        self.tray.poll_timer.stop()
+        self.tray.tray.hide()
+
+    def test_autostart_checkbox_defaults_off_and_persists(self):
+        self.assertFalse(self.tray.autostart_action.isChecked())
+        self.tray.autostart_action.setChecked(True)
+        self.assertTrue(tray_module.AUTOSTART_FILE.is_file())
+        self.assertIn("advan-workplus-camera", tray_module.AUTOSTART_FILE.read_text())
+        self.tray.autostart_action.setChecked(False)
+        self.assertFalse(tray_module.AUTOSTART_FILE.exists())
+
+    def test_auto_label_shows_detected_light_lane_without_auto_prefix(self):
+        self.assertEqual(tray_module.header_policy_label("auto", "bright"), "Good light")
+        self.assertEqual(tray_module.header_policy_label("auto", "dim"), "Low light")
+        self.assertEqual(tray_module.policy_label("auto", "bright"), "Auto (Good light)")
+        self.assertEqual(tray_module.policy_label("auto", "dim"), "Auto (Low light)")
+
+    def test_header_contains_brand_profile_and_fps_without_duplicate_status(self):
+        self.tray.hd_active = True
+        self.tray.hd_state = {
+            "mode": "25", "target_fps": 25, "measured_fps": 24.9,
+            "display_fps": 25,
+        }
+        self.tray.update_ui()
+        self.assertEqual(
+            self.tray.header.text(),
+            "Advan WorkPlus Camera — Aktif · Good light · 24.9 fps",
+        )
+        self.tray.menu.popup(QPoint(0, 0))
+        self.app.processEvents()
+        self.assertFalse(self.tray.toggle_action.isVisible())
+        self.tray.menu.close()
+        self.assertFalse(any("Kamera virtual aktif" in a.text() for a in self.tray.menu.actions()))
+        self.assertEqual(self.tray.off_action.text(), "Tanpa tweak")
+        self.assertIs(self.tray.mode_menu.actions()[0], self.tray.off_action)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

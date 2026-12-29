@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Unit tests for the single-app virtual camera controller (no camera)."""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+spec = importlib.util.spec_from_loader(
+    "kjhd", importlib.machinery.SourceFileLoader("kjhd", str(HERE.parent / "advan_workplus_backend.py"))
+)
+kjhd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kjhd)
+
+
+def feed(ctrl, start, end, luma, step=0.1):
+    t = start
+    switches = []
+    while t < end:
+        ctrl.add(t, luma)
+        new = ctrl.evaluate(t)
+        if new:
+            switches.append((t, new))
+        t += step
+    return switches, t
+
+
+class ControllerTests(unittest.TestCase):
+    TH = {"dim_enter": 122, "dim_exit": 136}
+
+    def test_initial_modes_and_primary_pairs(self):
+        self.assertEqual(kjhd.BRIGHT_MODES, ("hd25", "hd24"))
+        self.assertEqual(kjhd.DIM_MODES, ("hd15", "hd16"))
+        self.assertEqual(kjhd.initial_mode_for("auto"), "hd25")
+        self.assertEqual(kjhd.initial_mode_for("25"), "hd25")
+        self.assertEqual(kjhd.initial_mode_for("24"), "hd24")
+        self.assertEqual(kjhd.initial_mode_for("15"), "hd15")
+        self.assertEqual(kjhd.initial_mode_for("16"), "hd16")
+        self.assertEqual(kjhd.ALTERNATE["hd25"], "hd24")
+        self.assertEqual(kjhd.ALTERNATE["hd24"], "hd25")
+        self.assertEqual(kjhd.ALTERNATE["hd15"], "hd16")
+        self.assertEqual(kjhd.ALTERNATE["hd16"], "hd15")
+
+    def test_daemon_detection_accepts_only_unified_entrypoint(self):
+        with patch.object(kjhd, "_pid_cmdline", return_value="python3 /opt/advan-workplus-camera run --mode auto"):
+            self.assertTrue(kjhd._pid_is_hd(os.getpid()))
+        with patch.object(kjhd, "_pid_cmdline", return_value="python3 /old/kamera-jernih-hd run"):
+            self.assertFalse(kjhd._pid_is_hd(os.getpid()))
+
+    def test_bright_room_stays_25(self):
+        c = kjhd.ModeController("auto", "hd25", self.TH)
+        switches, _ = feed(c, 0.0, 6.0, 170.0)
+        self.assertEqual(switches, [])
+        self.assertEqual(c.current, "hd25")
+
+    def test_dim_room_switches_to_15_and_stays(self):
+        c = kjhd.ModeController("auto", "hd25", self.TH)
+        switches, _ = feed(c, 0.0, 10.0, 90.0)
+        self.assertEqual([m for _, m in switches], ["hd15"])
+        self.assertEqual(c.current, "hd15")
+
+    def test_hysteresis_blocks_oscillation(self):
+        c = kjhd.ModeController("auto", "hd25", self.TH)
+        s1, t = feed(c, 0.0, 6.0, 90.0)
+        self.assertEqual([m for _, m in s1], ["hd15"])
+        s2, _ = feed(c, t, t + 10.0, 120.0)   # between 112 and 140: stay dim
+        self.assertEqual(s2, [])
+        self.assertEqual(c.current, "hd15")
+        s3, _ = feed(c, t + 10.0, t + 20.0, 200.0)
+        self.assertEqual([m for _, m in s3], ["hd25"])
+        self.assertEqual(c.current, "hd25")
+
+    def test_fixed_policies_never_switch_by_luma(self):
+        cases = (("25", "hd25", 10.0), ("24", "hd24", 10.0),
+                 ("15", "hd15", 250.0), ("16", "hd16", 250.0))
+        for policy, mode, luma in cases:
+            c = kjhd.ModeController(policy, mode, self.TH)
+            switches, _ = feed(c, 0.0, 6.0, luma)
+            self.assertEqual(switches, [])
+            self.assertEqual(c.current, mode)
+
+    def test_short_blip_ignored(self):
+        c = kjhd.ModeController("auto", "hd25", self.TH)
+        feed(c, 0.0, 2.0, 170.0)
+        feed(c, 2.0, 3.0, 50.0)
+        switches, _ = feed(c, 3.0, 6.0, 170.0)
+        self.assertEqual(switches, [])
+        self.assertEqual(c.current, "hd25")
+
+    def test_fallback_uses_rounding_target(self):
+        # User-visible rounding: 14.9 == 15, 24.8 == 25, 23.89 == 24.
+        for mode, fps in (("hd25", 24.9), ("hd25", 24.8), ("hd24", 23.89),
+                          ("hd15", 14.9), ("hd16", 15.95)):
+            self.assertIsNone(kjhd.fallback_reason(mode, fps, 6.0, False), (mode, fps))
+        self.assertIsNone(kjhd.fallback_reason("hd25", 24.5, 6.0, False))
+        self.assertIsNotNone(kjhd.fallback_reason("hd25", 24.49, 6.0, False))
+        self.assertIsNone(kjhd.fallback_reason("hd24", 23.5, 6.0, False))
+        self.assertIsNotNone(kjhd.fallback_reason("hd24", 23.49, 6.0, False))
+        self.assertIsNone(kjhd.fallback_reason("hd15", 14.5, 6.0, False))
+        self.assertIsNotNone(kjhd.fallback_reason("hd15", 14.49, 6.0, False))
+        self.assertIsNotNone(kjhd.fallback_reason("hd16", 15.49, 6.0, False))
+
+    def test_fallback_predicate_guards_and_metrics(self):
+        self.assertIsNone(kjhd.fallback_reason("hd25", 18.0, 2.0, False))   # too early
+        self.assertIsNone(kjhd.fallback_reason("hd25", 18.0, 6.0, True))    # tried
+        self.assertIsNone(kjhd.fallback_reason("hd25", 0.0, 6.0, False))
+        r = kjhd.fallback_reason("hd25", 18.0, 6.0, False)
+        self.assertIn("18", r)
+        self.assertIn("25", r)
+        # jitter and luma flicker are automatic fallback triggers
+        self.assertIsNone(kjhd.fallback_reason("hd25", 24.9, 6.0, False, jitter=0.1, flicker=0.2))
+        self.assertIn("jitter", kjhd.fallback_reason("hd25", 24.9, 6.0, False, jitter=0.5))
+        self.assertIn("luma", kjhd.fallback_reason("hd25", 24.9, 6.0, False, flicker=8.0))
+        # hidden testing override forces the fallback even when rounding would pass
+        self.assertIsNotNone(kjhd.fallback_reason("hd25", 24.9, 6.0, False, min_fps=26))
+        self.assertIsNotNone(kjhd.fallback_reason("hd15", 14.9, 6.0, False, min_fps=16))
+
+    def test_jitter_and_flicker_helpers(self):
+        steady = [(i * 0.04, 100.0) for i in range(20)]
+        self.assertLess(kjhd.cadence_jitter(steady), 0.01)
+        self.assertEqual(kjhd.luma_flicker(steady), 0.0)
+        irregular = [(0.0, 100.0), (0.02, 100.0), (0.10, 100.0), (0.12, 100.0),
+                     (0.22, 100.0), (0.24, 100.0)]
+        self.assertGreater(kjhd.cadence_jitter(irregular), 0.35)
+        flicker = [(i * 0.04, 100.0 + (20 if i % 2 else -20)) for i in range(20)]
+        self.assertGreater(kjhd.luma_flicker(flicker), 4.0)
+
+    def test_row_banding_detects_horizontal_stripes_not_smooth_gradient(self):
+        flat = bytes([100] * (64 * 36))
+        gradient = bytes(min(255, y * 5) for y in range(36) for _ in range(64))
+        stripes = bytes((110 if y % 2 else 90) for y in range(36) for _ in range(64))
+        self.assertLess(kjhd.row_banding(flat), 0.01)
+        self.assertLess(kjhd.row_banding(gradient), 1.0)
+        self.assertGreater(kjhd.row_banding(stripes), 5.0)
+
+    def test_center_luma_ignores_bright_edges(self):
+        frame = bytes(20 if 16 <= x < 48 else 240 for _y in range(36) for x in range(64))
+        self.assertLess(kjhd.center_luma(frame), 21.0)
+
+    def test_off_builds_unfiltered_virtual_stream(self):
+        passthrough = kjhd.build_ffmpeg_cmd("/dev/video0", "v4l2:/dev/video10", "off")
+        filtered = kjhd.build_ffmpeg_cmd("/dev/video0", "v4l2:/dev/video10", "hd25")
+        graph = passthrough[passthrough.index("-filter_complex") + 1]
+        self.assertNotIn("removegrain", graph)
+        self.assertIn("removegrain", filtered[filtered.index("-filter_complex") + 1])
+
+    def test_bright_fallback_target_and_lane_memory(self):
+        c = kjhd.ModeController("auto", "hd25", self.TH)
+        result = c.fallback_candidate(18.0, 6.0)
+        self.assertEqual(result[0], "hd24")
+        self.assertIn("fps", result[1])
+        c.mark_fallback(result[0])
+        self.assertEqual(c.bright_mode, "hd24")
+        self.assertTrue(c.fallback_tried["bright"])
+        # Once tried, this lane never flips again automatically.
+        c.current = "hd24"
+        self.assertIsNone(c.fallback_candidate(18.0, 6.0))
+        # Dim switch uses the primary dim mode, not the bright fallback.
+        switches, t = feed(c, 0.0, 6.0, 90.0)
+        self.assertEqual([m for _, m in switches], ["hd15"])
+        # Dim fallback -> hd16, remembered for the next dim period.
+        self.assertEqual(c.fallback_candidate(10.0, 6.0)[0], "hd16")
+        c.mark_fallback("hd16")
+        c.current = "hd16"
+        self.assertEqual(c.dim_mode, "hd16")
+        # Back to bright: returns to hd24 because bright fell back earlier.
+        switches, _ = feed(c, t, t + 10.0, 200.0)
+        self.assertEqual([m for _, m in switches], ["hd24"])
+
+    def test_dim_fallback_target(self):
+        c = kjhd.ModeController("auto", "hd15", self.TH)
+        self.assertEqual(c.fallback_candidate(10.0, 6.0)[0], "hd16")
+        c.mark_fallback("hd16")
+        self.assertEqual(c.dim_mode, "hd16")
+
+    def test_fixed_policy_falls_back_within_lane(self):
+        c = kjhd.ModeController("24", "hd24", self.TH)
+        self.assertEqual(c.fallback_candidate(18.0, 6.0)[0], "hd25")
+        c.mark_fallback("hd25")
+        c.current = "hd25"
+        switches, _ = feed(c, 0.0, 6.0, 10.0)
+        self.assertEqual(switches, [])
+        c2 = kjhd.ModeController("15", "hd15", self.TH)
+        self.assertEqual(c2.fallback_candidate(10.0, 6.0)[0], "hd16")
+
+    def test_set_policy_live(self):
+        c = kjhd.ModeController("auto", "hd15", self.TH)
+        self.assertEqual(c.set_policy("25"), "hd25")  # good light targets primary
+        self.assertEqual(c.set_policy("auto"), "hd15")  # auto keeps current lane
+        self.assertEqual(c.set_policy("15"), "hd15")
+        self.assertEqual(c.set_policy("24"), "hd24")
+        self.assertEqual(c.set_policy("16"), "hd16")
+        self.assertEqual(c.policy, "16")
+        self.assertEqual(c.set_policy("off"), "off")
+        self.assertEqual(c.set_policy("auto"), "hd15")
+        self.assertEqual(c.policy, "auto")
+        # auto from a forced fallback returns to that lane's primary mode
+        c_fb = kjhd.ModeController("16", "hd16", self.TH)
+        self.assertEqual(c_fb.set_policy("auto"), "hd15")
+        c_fb2 = kjhd.ModeController("24", "hd24", self.TH)
+        self.assertEqual(c_fb2.set_policy("auto"), "hd25")
+        # fallback memory is used by the lane's manual profile
+        c2 = kjhd.ModeController("auto", "hd25", self.TH)
+        c2.mark_fallback("hd24")
+        self.assertEqual(c2.set_policy("25"), "hd24")
+        with self.assertRaises(ValueError):
+            c2.set_policy("nope")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,1171 @@
+#!/usr/bin/env python3
+"""Advan WorkPlus Camera — Linux V2-style virtual camera with adaptive frame rate.
+
+Pipeline:
+  USB Camera (0c45:6366, 1280x720 MJPEG)
+    -> FFmpeg quality filter (light spatial denoise, colour neutralisation,
+       gentle gamma/contrast, warm balance, light sharpening)
+    -> v4l2loopback device "Advan WorkPlus Camera" (a normal webcam for Zoom,
+       Meet, Chrome, OBS, etc.)
+    -> low-res luma tap -> adaptive mode controller
+
+Adaptive target (auto):
+  * Enough light : 25 fps primary (native 25 fps interval, exposure 400 ->
+                   measured ~24.9 fps).  Fallback 24 fps (exposure 417 ->
+                   ~23.9 fps) if 25 fps cannot be applied/maintained.
+  * Low light    : 15 fps primary (native 15 fps interval, exposure 667 ->
+                   measured ~15.0 fps), using neutral camera controls
+                   (gain 0, gamma 120, lower brightness) so the image stays
+                   clean and matches the camera's natural look.  Fallback
+                   16 fps (exposure 625 -> ~15.95 fps).
+  Primary modes are the native 25/15 fps camera intervals with lower measured
+  cadence jitter; 24/16 fps are silent automatic fallbacks (no normal UI
+  option; available only for testing).  Fallback triggers automatically on
+  apply errors, rounded-target fps loss, excessive cadence jitter, or unstable
+  luma/flicker.  Measured fps are rounded to the nearest integer before being
+  compared with the target (14.9 -> 15, 24.8 -> 25, 23.89 -> 24).
+  Exposure/controls are changed live while FFmpeg is streaming, so no
+  pipeline restart or freeze is needed when the light or policy changes.
+
+Requires v4l2loopback (one-time sudo step: linux/setup-loopback.sh) and
+ffmpeg.  Use `advan-workplus-camera run` in the foreground or `start`/`stop`.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Optional
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import camera_controls  # noqa: E402  (same directory)
+
+LOOPBACK_LABEL = "Advan WorkPlus Camera"
+DEFAULT_LOOPBACK_NR = os.environ.get("ADVPW_CAMERA_VIDEO_NR", "10")
+CACHE_DIR = camera_controls.CACHE_DIR
+STATE_FILE = CACHE_DIR / "hd-state.json"
+LOCK_FILE = CACHE_DIR / "hd.lock"
+LOG_FILE = CACHE_DIR / "hd.log"
+LOG_FILE_OLD = CACHE_DIR / "hd.log.old"
+
+# Static luma tap size (bytes per frame = 64*36 = 2304).
+STAT_W, STAT_H = 64, 36
+STAT_SIZE = STAT_W * STAT_H
+
+# Quality filter.  Deliberately avoids the withdrawn Windows AO3 red-patch
+# recipe (vibrance + colortemperature 6000 + contrast 1.35 + RedBoost) and the
+# old heavy gamma-lift/filter chain that washed out low light and was too slow
+# to keep up with 25 fps on this laptop (causing false fps fallbacks).
+# It keeps the camera's natural/OBS-like contrast and colour, adds fast spatial
+# + mild temporal denoise (hqdn3d), and pulls skin reds down slightly
+# (colorbalance rm<0, saturation 0.98) without shifting the whole image.
+FILTER = (
+    "format=yuv420p,"
+    "removegrain=m0=4,"
+    "hqdn3d=2.2:1.8:3:2.5,"
+    "boxblur=lr=0:lp=0:cr=2:cp=1,"
+    "eq=contrast=1.03:saturation=0.98,"
+    "colorbalance=rm=-0.03:bm=0.015,"
+    "unsharp=5:5:0.3:5:5:0"
+)
+
+# Center-region thresholds avoid a bright wall/lamp masking a dark face.
+# The tap is 64x36, and the central 50% x / 61% y region is used for Auto.
+THRESHOLDS = {
+    "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "122")),
+    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "136")),
+}
+
+# hidden test hook, scales the luma used for decisions only
+LUMA_SCALE = float(os.environ.get("ADVPW_CAMERA_LUMA_SCALE", "1"))
+
+MODE_LABELS = {
+    "hd25": "25 fps",
+    "hd24": "24 fps",
+    "hd15": "15 fps",
+    "hd16": "16 fps",
+    "off": "default pabrik · passthrough",
+}
+TARGET_FPS = {"hd25": 25, "hd24": 24, "hd15": 15, "hd16": 16, "off": 0}
+
+# Primary/fallback pairs come from camera_controls so the tray, CLI and docs agree:
+#   bright: primary 25 fps (native interval 0.040 s), fallback 24 fps
+#   dim   : primary 15 fps (native interval 0.067 s), fallback 16 fps
+BRIGHT_MODES = (camera_controls.HD_PRIMARY["bright"], camera_controls.HD_FALLBACK["bright"])
+DIM_MODES = (camera_controls.HD_PRIMARY["dim"], camera_controls.HD_FALLBACK["dim"])
+ALL_MODES = BRIGHT_MODES + DIM_MODES
+LANE = {m: "bright" for m in BRIGHT_MODES}
+LANE.update({m: "dim" for m in DIM_MODES})
+ALTERNATE = {
+    BRIGHT_MODES[0]: BRIGHT_MODES[1],
+    BRIGHT_MODES[1]: BRIGHT_MODES[0],
+    DIM_MODES[0]: DIM_MODES[1],
+    DIM_MODES[1]: DIM_MODES[0],
+}
+INITIAL_MODE = {
+    "auto": BRIGHT_MODES[0],
+    "25": "hd25",
+    "24": "hd24",
+    "15": "hd15",
+    "16": "hd16",
+}
+
+# Silent automatic fallback.  The target is judged using user-visible
+# rounding: 14.9 is 15 fps, 24.8 is 25 fps, 23.89 is 24 fps.  Therefore a mode
+# falls back when measured fps drops below target - 0.5 after FALLBACK_SETTLE
+# seconds.  Jitter (CV of frame intervals) and luma flicker are extra
+# automatic triggers for glitches / mains-flicker shadows.
+FALLBACK_SETTLE = float(os.environ.get("ADVPW_CAMERA_FALLBACK_SETTLE", "5.0"))
+FALLBACK_JITTER_CV = float(os.environ.get("ADVPW_CAMERA_FALLBACK_JITTER", "0.35"))
+FALLBACK_FLICKER = float(os.environ.get("ADVPW_CAMERA_FALLBACK_FLICKER", "4.0"))
+BANDING_LIMIT = float(os.environ.get("ADVPW_CAMERA_BANDING_LIMIT", "3.0"))
+# Hidden testing override: absolute minimum measured fps (e.g. 26 forces 25 ->
+# 24 fallback; 16 forces 15 -> 16).  Unset = use rounding rule.
+_raw_min_fps = os.environ.get("ADVPW_CAMERA_FALLBACK_MIN_FPS", "").strip()
+FALLBACK_MIN_FPS = float(_raw_min_fps) if _raw_min_fps else None
+
+
+def rounded_fps(fps: float) -> int:
+    """Round half up to the nearest integer fps (24.5 -> 25, 23.5 -> 24)."""
+    return int(math.floor(fps + 0.5))
+
+
+def initial_mode_for(policy: str) -> str:
+    return "off" if policy == "off" else INITIAL_MODE.get(policy, BRIGHT_MODES[0])
+
+
+def cadence_jitter(samples) -> float:
+    """Coefficient of variation of inter-frame arrival intervals."""
+    items = list(samples)
+    if len(items) < 4:
+        return 0.0
+    intervals = [b[0] - a[0] for a, b in zip(items, items[1:]) if b[0] > a[0]]
+    if len(intervals) < 3:
+        return 0.0
+    mean = sum(intervals) / len(intervals)
+    if mean <= 0:
+        return 0.0
+    var = sum((x - mean) ** 2 for x in intervals) / len(intervals)
+    return math.sqrt(var) / mean
+
+
+def luma_flicker(samples) -> float:
+    """Mean absolute frame-to-frame average-luma change (flicker heuristic)."""
+    items = list(samples)
+    if len(items) < 4:
+        return 0.0
+    lv = [l for _, l in items]
+    return sum(abs(b - a) for a, b in zip(lv, lv[1:])) / (len(lv) - 1)
+
+
+def row_banding(frame: bytes, width: int = STAT_W, height: int = STAT_H) -> float:
+    """Score horizontal light bands in one gray tap frame (0..255 luma)."""
+    if len(frame) != width * height or height < 5:
+        return 0.0
+    rows = [sum(frame[y * width:(y + 1) * width]) / width for y in range(height)]
+    residual = []
+    for y in range(2, height - 2):
+        trend = sum(rows[y - 2:y + 3]) / 5
+        residual.append(rows[y] - trend)
+    return math.sqrt(sum(value * value for value in residual) / len(residual))
+
+
+def center_luma(frame: bytes, width: int = STAT_W, height: int = STAT_H) -> float:
+    """Average central image region, excluding bright peripheral background."""
+    x0, x1 = width // 4, width * 3 // 4
+    y0, y1 = height * 19 // 100, height * 81 // 100
+    return sum(frame[y * width + x] for y in range(y0, y1) for x in range(x0, x1)) / ((x1 - x0) * (y1 - y0))
+
+
+def fallback_reason(current: str, measured_fps: float, elapsed: float,
+                    tried: bool, jitter: float = 0.0, flicker: float = 0.0,
+                    min_fps: Optional[float] = None,
+                    jitter_limit: Optional[float] = None,
+                    flicker_limit: Optional[float] = None) -> Optional[str]:
+    """Return a human reason when `current` should switch to its alternate."""
+    if tried or elapsed < FALLBACK_SETTLE:
+        return None
+    if measured_fps <= 0:
+        return None
+    if min_fps is None:
+        min_fps = FALLBACK_MIN_FPS
+    threshold = min_fps if min_fps is not None else TARGET_FPS[current] - 0.5
+    if measured_fps < threshold:
+        return (
+            f"fps {measured_fps:.1f} (dibulatkan {rounded_fps(measured_fps)}, "
+            f"target {TARGET_FPS[current]})"
+        )
+    jl = FALLBACK_JITTER_CV if jitter_limit is None else jitter_limit
+    if jitter > jl:
+        return f"jitter {jitter:.2f} > {jl:.2f}"
+    fl = FALLBACK_FLICKER if flicker_limit is None else flicker_limit
+    if flicker > fl:
+        return f"luma tidak stabil {flicker:.1f} > {fl:.1f}"
+    return None
+
+
+def should_fallback_mode(current: str, measured_fps: float, elapsed: float,
+                         tried: bool, min_fps: Optional[float] = None,
+                         jitter: float = 0.0, flicker: float = 0.0) -> bool:
+    return fallback_reason(
+        current, measured_fps, elapsed, tried, jitter=jitter, flicker=flicker,
+        min_fps=min_fps,
+    ) is not None
+
+
+class HDError(RuntimeError):
+    pass
+
+
+class AlreadyRunning(HDError):
+    pass
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def read_state() -> Optional[dict]:
+    try:
+        data = json.loads(STATE_FILE.read_text())
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _pid_is_hd(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    cmdline = _pid_cmdline(pid)
+    args = cmdline.split()
+    script = next((Path(arg).name for arg in args if "advan-workplus-camera" in arg), "")
+    return script == "advan-workplus-camera" and "run" in args
+
+
+def active_state() -> Optional[dict]:
+    state = read_state()
+    if not state:
+        return None
+    pid = int(state.get("pid") or 0)
+    if state.get("status") == "running" and _pid_is_hd(pid):
+        return state
+    return None
+
+
+def _loopback_name(devnode: str) -> str:
+    try:
+        node = Path("/sys/class/video4linux") / Path(devnode).name
+        return (node / "name").read_text().strip()
+    except OSError:
+        return ""
+
+
+def find_loopback(override: Optional[str] = None) -> Optional[str]:
+    """Find the v4l2loopback device.
+
+    Prefers a device labelled "Advan WorkPlus Camera" (set by setup-loopback.sh),
+    but also accepts a loopback loaded with a bare `modprobe v4l2loopback`
+    (card label "Dummy video device ...", driver "v4l2 loopback").
+    """
+    if override:
+        return override if Path(override).exists() else None
+    env = os.environ.get("ADVPW_CAMERA_DEVICE")
+    if env:
+        return env if Path(env).exists() else None
+    root = Path("/sys/class/video4linux")
+    if not root.exists():
+        return None
+    nodes = sorted(root.glob("video*"), key=lambda p: int("".join(ch for ch in p.name if ch.isdigit()) or 0))
+    labelled: list[str] = []
+    fallback: list[str] = []
+    for node in nodes:
+        try:
+            name = (node / "name").read_text().strip()
+        except OSError:
+            continue
+        if LOOPBACK_LABEL.lower() in name.lower():
+            labelled.append(f"/dev/{node.name}")
+            continue
+        if "dummy video device" in name.lower():
+            fallback.append(f"/dev/{node.name}")
+            continue
+        devnode = f"/dev/{node.name}"
+        try:
+            proc = subprocess.run(
+                ["v4l2-ctl", "-d", devnode, "--info"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode == 0 and "v4l2 loopback" in proc.stdout.lower():
+            fallback.append(devnode)
+    if labelled:
+        return labelled[0]
+    return fallback[0] if fallback else None
+
+
+def loopback_missing_message() -> str:
+    return (
+        f"Kamera virtual '{LOOPBACK_LABEL}' belum tersedia.\n"
+        "Jalankan sekali (butuh sudo):\n"
+        "  sudo ~/.local/share/advan-workplus-camera/setup-loopback.sh\n"
+        "atau dari repo: sudo linux/setup-loopback.sh\n"
+        "Setelah itu buka ulang daftar kamera di aplikasi video call."
+    )
+
+
+def build_ffmpeg_cmd(camera: str, sink: str, mode: str = "hd25") -> list[str]:
+    """Build the FFmpeg command.
+
+    sink = "v4l2:/dev/videoN" -> live virtual camera
+           "file:/path.mkv"    -> test recording (no loopback needed)
+           "null"              -> discard main output (test)
+    The gray luma stream is always written to stdout.
+    """
+    fc = (
+        f"[0:v]split=2[out][stat];[stat]scale={STAT_W}:{STAT_H}:flags=area,format=gray[gray]"
+        if mode == "off" else
+        f"[0:v]{FILTER},split=2[out][stat];"
+        f"[stat]scale={STAT_W}:{STAT_H}:flags=area,format=gray[gray]"
+    )
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-f", "v4l2", "-input_format", "mjpeg", "-video_size", camera_controls.CAPTURE_SIZE,
+        "-framerate", "30", "-i", camera,
+        "-filter_complex", fc,
+        "-map", "[out]", "-fps_mode", "passthrough",
+    ]
+    if sink.startswith("v4l2:"):
+        dev = sink.split(":", 1)[1]
+        cmd += ["-f", "v4l2", "-pix_fmt", "yuyv422", dev]
+    elif sink.startswith("file:"):
+        path = sink.split(":", 1)[1]
+        cmd += ["-c:v", "mjpeg", "-q:v", "3", "-y", path]
+    elif sink == "null":
+        cmd += ["-f", "null", "-"]
+    else:
+        raise HDError(f"Sink tidak dikenal: {sink}")
+    # Each output needs passthrough: otherwise FFmpeg defaults to CFR 30 fps
+    # and duplicates frames (wrong fps readout and duplicated frames in the
+    # virtual camera).  With passthrough the camera's real 24/25/15 fps cadence
+    # is preserved on both the sink and the luma tap.
+    cmd += ["-map", "[gray]", "-fps_mode", "passthrough",
+            "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
+    return cmd
+
+
+def _sink_default(devnode: Optional[str]) -> str:
+    if not devnode:
+        raise HDError(loopback_missing_message())
+    return f"v4l2:{devnode}"
+
+
+class StatsReader(threading.Thread):
+    """Read 64x36 gray frames and enqueue (time, luma, horizontal-band score)."""
+
+    def __init__(self, stream, out: "queue.Queue[tuple[float, float, float, float]]"):
+        super().__init__(daemon=True, name="hd-stats")
+        self.stream = stream
+        self.out = out
+        self.stop_flag = threading.Event()
+        self.prev_rows: Optional[list[float]] = None
+
+    def run(self) -> None:
+        try:
+            while not self.stop_flag.is_set():
+                data = self.stream.read(STAT_SIZE)
+                if not data or len(data) < STAT_SIZE:
+                    break
+                rows = [sum(data[y * STAT_W:(y + 1) * STAT_W]) / STAT_W for y in range(STAT_H)]
+                luma = center_luma(data)
+                banding = row_banding(data)
+                motion = 0.0 if self.prev_rows is None else sum(abs(a - b) for a, b in zip(rows, self.prev_rows)) / STAT_H
+                self.prev_rows = rows
+                self.out.put((time.monotonic(), luma, banding, motion))
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.out.put((time.monotonic(), -1.0, 0.0, 0.0))
+            except Exception:
+                pass
+
+
+class ModeController:
+    """Hysteresis + debounce controller for adaptive 25/24 <-> 15/16 fps modes."""
+
+    def __init__(self, policy: str, start_mode: str, thresholds: Optional[dict] = None):
+        self.policy = policy  # auto | 25 | 24 | 15 | 16
+        self.current = start_mode
+        # Lane memory always starts at the primary mode.  A test start in 24/16
+        # must not become the remembered user preference.
+        self.bright_mode = BRIGHT_MODES[0]
+        self.dim_mode = DIM_MODES[0]
+        self.fallback_tried = {"bright": False, "dim": False}
+        self.th = dict(THRESHOLDS)
+        if thresholds:
+            self.th.update(thresholds)
+        self.window: deque[tuple[float, float]] = deque()
+        self.pending: Optional[str] = None
+        self.pending_since = 0.0
+        self.suppress_until = 0.0
+        self.last_eval = 0.0
+
+    @property
+    def target_fps(self) -> int:
+        return TARGET_FPS[self.current]
+
+    def reset_window(self, now: float) -> None:
+        self.window.clear()
+        self.pending = None
+        self.suppress_until = now + 2.2
+
+    def add(self, now: float, luma: float) -> None:
+        self.window.append((now, luma))
+        # Short window: light-level decisions follow recent frames; the
+        # debounce below rejects brief shadows/blips without letting a 2 s
+        # moving average linger on a short dark spike.
+        cutoff = now - 0.5
+        while self.window and self.window[0][0] < cutoff:
+            self.window.popleft()
+
+    def average(self) -> Optional[float]:
+        if not self.window:
+            return None
+        return sum(v for _, v in self.window) / len(self.window)
+
+    def fallback_candidate(self, measured_fps: float, elapsed: float,
+                           jitter: float = 0.0, flicker: float = 0.0,
+                           min_fps: Optional[float] = None
+                           ) -> Optional[tuple[str, str]]:
+        """Return (alternate_mode, reason) when the current mode should fall back."""
+        if self.current == "off":
+            return None
+        lane = LANE[self.current]
+        reason = fallback_reason(
+            self.current, measured_fps, elapsed, self.fallback_tried[lane],
+            jitter=jitter, flicker=flicker, min_fps=min_fps,
+        )
+        if reason is None:
+            return None
+        return ALTERNATE[self.current], reason
+
+    def mark_fallback(self, new_mode: str) -> None:
+        """Remember that this lighting lane switched to its fallback."""
+        lane = LANE[new_mode]
+        self.fallback_tried[lane] = True
+        if lane == "bright":
+            self.bright_mode = new_mode
+        else:
+            self.dim_mode = new_mode
+
+    def set_policy(self, policy: str) -> str:
+        """Change policy live; return the mode that policy wants now."""
+        if policy not in camera_controls.HD_POLICIES:
+            raise ValueError(f"Kebijakan HD tidak dikenal: {policy}")
+        self.policy = policy
+        if policy == "auto":
+            # Resume the lane's remembered working mode (primary unless that
+            # lane already fell back automatically), not a temporary test mode.
+            if self.current == "off" or LANE[self.current] == "bright":
+                return self.bright_mode
+            return self.dim_mode
+        if policy == "25":
+            return self.bright_mode
+        if policy == "24":
+            return "hd24"
+        if policy == "15":
+            return self.dim_mode
+        if policy == "16":
+            return "hd16"
+        return "off"
+
+    def _candidate(self, luma: float) -> Optional[str]:
+        if self.policy != "auto":
+            return None
+        if self.current in BRIGHT_MODES:
+            return self.dim_mode if luma < self.th["dim_enter"] else None
+        if self.current in DIM_MODES:
+            return self.bright_mode if luma > self.th["dim_exit"] else None
+        return None
+
+    def evaluate(self, now: float) -> Optional[str]:
+        """Return the new mode if a switch should happen now."""
+        if now < self.suppress_until:
+            return None
+        if now - self.last_eval < 0.25:
+            return None
+        if len(self.window) < 5:
+            return None
+        span = self.window[-1][0] - self.window[0][0]
+        if span < 0.3:
+            return None
+        self.last_eval = now
+        avg = self.average()
+        if avg is None:
+            return None
+        cand = self._candidate(avg)
+        if cand is None:
+            self.pending = None
+            return None
+        if cand != self.pending:
+            self.pending = cand
+            self.pending_since = now
+            return None
+        if now - self.pending_since < 1.5:
+            return None
+        self.current = cand
+        self.pending = None
+        self.reset_window(now)
+        return cand
+
+
+class HDSession:
+    def __init__(self, camera: str, sink: str, policy: str, duration: Optional[float],
+                 luma_scale: float):
+        self.camera = camera
+        self.sink = sink
+        self.policy = policy
+        self.duration = duration
+        self.luma_scale = luma_scale
+        self.saved_profile = camera_controls.load_profile()
+        self.start_mode = initial_mode_for(policy)
+        self.controller = ModeController(policy, self.start_mode)
+        self.mode_since = time.monotonic()
+        self.proc: Optional[subprocess.Popen] = None
+        self.reader: Optional[StatsReader] = None
+        self.q: "queue.Queue[tuple[float, float, float, float]]" = queue.Queue()
+        self.samples: deque[tuple[float, float]] = deque()
+        self.band_samples: deque[tuple[float, float]] = deque()
+        self.prev_luma_rows: Optional[list[float]] = None
+        self.motion_samples: deque[tuple[float, float]] = deque()
+        self.stop_event = threading.Event()
+        self.started_at = time.monotonic()
+        self.last_state_write = 0.0
+        self.last_policy_check = 0.0
+        self.last_request_id = None
+        self.last_log = ""
+        self.last_error: Optional[str] = None
+        self.lock_fd = None
+
+    # -- lock ---------------------------------------------------------------
+    def acquire_lock(self) -> None:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self.lock_fd = open(LOCK_FILE, "w")
+        try:
+            fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise AlreadyRunning("Sesi Advan WorkPlus Camera sudah aktif.") from exc
+
+    # -- logging ------------------------------------------------------------
+    def log(self, msg: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')} {msg}"
+        print(line, flush=True)
+
+    # -- mode controls ------------------------------------------------------
+    def apply_mode(self, mode: str) -> None:
+        profile = (camera_controls.PROFILE_BY_NAME["default"] if mode == "off"
+                   else camera_controls.HD_PROFILES[mode])
+        mismatches = camera_controls.apply_profile(self.camera, profile)
+        if mismatches:
+            raise HDError("Kontrol kamera gagal diverifikasi: " + "; ".join(mismatches))
+        self.controller.current = mode
+        self.mode_since = time.monotonic()
+        self.log(f"mode -> {mode} ({MODE_LABELS[mode]}, exposure={profile.exposure_time})")
+
+    def restart_ffmpeg(self) -> None:
+        """Rebuild graph when crossing filtered/passthrough boundary."""
+        if self.reader:
+            self.reader.stop_flag.set()
+        self.stop_ffmpeg()
+        self.q = queue.Queue()
+        self.start_ffmpeg()
+
+    def switch_mode(self, target: str, now: float, prev: Optional[str] = None,
+                    prefix: str = "") -> bool:
+        """Apply target; on error try its lane fallback, else restore prev."""
+        if prev is None:
+            prev = self.controller.current
+        try:
+            self.apply_mode(target)
+            if (target == "off") != (prev == "off"):
+                self.restart_ffmpeg()
+            return True
+        except (camera_controls.CameraError, camera_controls.BusyError, HDError) as exc:
+            alt = ALTERNATE.get(target)
+            lane = LANE.get(target)
+            if alt and lane and not self.controller.fallback_tried[lane]:
+                self.controller.mark_fallback(alt)
+                self.log(
+                    f"{prefix}{MODE_LABELS[target]} gagal diterapkan ({exc}); "
+                    f"fallback ke {MODE_LABELS[alt]}"
+                )
+                try:
+                    self.apply_mode(alt)
+                    self.samples.clear()
+                    self.band_samples.clear()
+                    self.controller.reset_window(time.monotonic())
+                    return True
+                except (camera_controls.CameraError, camera_controls.BusyError, HDError) as exc2:
+                    self.log(f"fallback {MODE_LABELS[alt]} gagal: {exc2}")
+            else:
+                self.log(f"{prefix}gagal pindah mode {MODE_LABELS[target]}: {exc}")
+            self.controller.current = prev
+            return False
+
+    def change_policy(self, policy: str, now: float) -> bool:
+        """Live policy change via the tray/CLI (`advan-workplus-camera mode`)."""
+        old_policy = self.policy
+        target = self.controller.set_policy(policy)
+        self.policy = policy
+        self.log(f"profil -> {policy} (sebelumnya {old_policy})")
+        if target == self.controller.current:
+            return False
+        prev = self.controller.current
+        self.switch_mode(target, now, prev=prev, prefix="profil: ")
+        self.samples.clear()
+        self.band_samples.clear()
+        self.motion_samples.clear()
+        self.controller.reset_window(now)
+        return True
+
+    # -- state --------------------------------------------------------------
+    def write_state(self, now: float, fps: float, luma: Optional[float],
+                    banding: Optional[float] = None, status: str = "running") -> None:
+        if status == "running":
+            lane = LANE.get(self.controller.current, "off")
+            data = {
+                "status": "running",
+                "pid": os.getpid(),
+                "started": _now_iso(),
+                "mode": self.policy,
+                "profile": self.controller.current,
+                "label": MODE_LABELS[self.controller.current],
+                "lane": lane,
+                "target_fps": self.controller.target_fps,
+                "measured_fps": round(fps, 1),
+                "display_fps": rounded_fps(fps) if fps > 0 else 0,
+                "luma": round(luma, 1) if luma is not None else None,
+                "banding": round(banding, 2) if banding is not None else None,
+                "banding_detected": banding is not None and banding >= BANDING_LIMIT,
+                "power_line_frequency_hz": 50,
+                "luma_scale": self.luma_scale,
+                "sink": self.sink,
+                "device": self.camera,
+                "updated": time.time(),
+                "auto": self.policy == "auto",
+            }
+            _atomic_write_json(STATE_FILE, data)
+        self.last_state_write = now
+
+    # -- process management -------------------------------------------------
+    def start_ffmpeg(self) -> None:
+        cmd = build_ffmpeg_cmd(self.camera, self.sink, self.controller.current)
+        self.log("ffmpeg: " + " ".join(cmd))
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, bufsize=STAT_SIZE,
+        )
+        self.reader = StatsReader(self.proc.stdout, self.q)
+        self.reader.start()
+
+    def stop_ffmpeg(self) -> str:
+        if not self.proc:
+            return ""
+        proc = self.proc
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        err = ""
+        try:
+            if proc.stderr:
+                err = proc.stderr.read().decode("utf-8", "replace").strip()
+        except Exception:
+            pass
+        return err
+
+    def restore_camera(self) -> None:
+        profile = camera_controls.PROFILE_BY_NAME.get(self.saved_profile) or camera_controls.PROFILE_BY_NAME["natural"]
+        for attempt in range(4):
+            try:
+                mismatches = camera_controls.apply_profile(self.camera, profile)
+                if not mismatches:
+                    self.log(f"kamera asli dipulihkan: {profile.name}")
+                    return
+                self.log("pemulihan kamera asli sebagian: " + "; ".join(mismatches))
+            except (camera_controls.CameraError, camera_controls.BusyError) as exc:
+                if attempt == 3:
+                    self.log(f"pemulihan kamera asli gagal: {exc}")
+                    return
+                time.sleep(0.35)
+            else:
+                return
+
+    # -- main loop ----------------------------------------------------------
+    def run(self) -> int:
+        self.acquire_lock()
+        # A request left over from a previous session must not override an
+        # explicit --mode (e.g. CLI testing with --mode 25).
+        camera_controls.clear_hd_request()
+        self.controller.current = self.start_mode
+
+        # Apply initial HD profile before opening the stream.  A short pause
+        # lets the sensor flush queued frames after a previous long exposure.
+        try:
+            self.apply_mode(self.start_mode)
+        except (camera_controls.CameraError, camera_controls.BusyError, HDError) as exc:
+            alt = ALTERNATE.get(self.start_mode)
+            lane = LANE.get(self.start_mode)
+            if alt and lane and not self.controller.fallback_tried[lane]:
+                self.log(
+                    f"{MODE_LABELS[self.start_mode]} tidak bisa diterapkan ({exc}); "
+                    f"fallback ke {MODE_LABELS[alt]}"
+                )
+                self.controller.mark_fallback(alt)
+                self.apply_mode(alt)
+            else:
+                raise
+        time.sleep(0.7)
+        # Remove any stale state after lock acquisition.
+        try:
+            STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.start_ffmpeg()
+        assert self.proc is not None
+        assert self.reader is not None
+        self.started_at = time.monotonic()
+        self.mode_since = self.started_at
+
+        last_fps = 0.0
+        last_luma: Optional[float] = None
+        last_banding: Optional[float] = None
+        try:
+            while not self.stop_event.is_set():
+                now = time.monotonic()
+                if self.duration is not None and now - self.started_at >= self.duration:
+                    self.log("durasi uji selesai")
+                    break
+
+                # Live profile switch requested by the tray (`mode` command).
+                if now - self.last_policy_check >= 0.4:
+                    self.last_policy_check = now
+                    req = camera_controls.read_hd_request()
+                    if req and req.get("id") != self.last_request_id:
+                        self.last_request_id = req.get("id")
+                        requested = req.get("policy")
+                        if requested and requested != self.policy:
+                            if self.change_policy(requested, now):
+                                last_fps = 0.0
+                                last_luma = None
+
+                # Drain samples (also notices EOF sentinel -1).
+                while True:
+                    try:
+                        ts, luma, banding, motion = self.q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if luma < 0:
+                        # reader ended
+                        if self.proc.poll() is not None:
+                            break
+                        continue
+                    self.samples.append((ts, luma))
+                    self.band_samples.append((ts, banding))
+                    self.motion_samples.append((ts, motion))
+                    self.controller.add(ts, luma * self.luma_scale)
+                cutoff = now - 2.0
+                while self.samples and self.samples[0][0] < cutoff:
+                    self.samples.popleft()
+                while self.band_samples and self.band_samples[0][0] < cutoff:
+                    self.band_samples.popleft()
+                while self.motion_samples and self.motion_samples[0][0] < cutoff:
+                    self.motion_samples.popleft()
+                if len(self.samples) >= 2:
+                    t0, _ = self.samples[0]
+                    t1, _ = self.samples[-1]
+                    span = t1 - t0
+                    last_fps = (len(self.samples) - 1) / span if span > 0.15 else 0.0
+                    last_luma = sum(v for _, v in self.samples) / len(self.samples)
+                    if self.band_samples:
+                        last_banding = sum(v for _, v in self.band_samples) / len(self.band_samples)
+
+                prev_mode = self.controller.current
+                new_mode = self.controller.evaluate(now) if self.policy == "auto" else None
+                if new_mode:
+                    self.switch_mode(new_mode, now, prev=prev_mode)
+                    # Give the camera a moment to settle after exposure change.
+                    self.samples.clear()
+                    self.band_samples.clear()
+                    self.controller.reset_window(time.monotonic())
+                    last_fps = 0.0
+                    last_luma = None
+                    last_banding = None
+
+                # Silent automatic fallback: rounding-based fps target,
+                # cadence jitter, or luma flicker.
+                if self.policy != "off" and len(self.samples) >= 8:
+                    jitter = cadence_jitter(self.samples)
+                    flicker = luma_flicker(self.samples)
+                    motion = sum(v for _, v in self.motion_samples) / max(1, len(self.motion_samples))
+                    # Screen/camera motion changes scene brightness legitimately;
+                    # only interpret average-luma swings as flicker in a static view.
+                    if motion > 7.0:
+                        flicker = 0.0
+                else:
+                    jitter = flicker = 0.0
+                result = self.controller.fallback_candidate(
+                    last_fps, now - self.mode_since,
+                    jitter=jitter, flicker=flicker,
+                )
+                if result:
+                    alt, reason = result
+                    cur = self.controller.current
+                    self.controller.mark_fallback(alt)
+                    self.log(
+                        f"{MODE_LABELS[cur]} fallback otomatis -> "
+                        f"{MODE_LABELS[alt]} ({reason})"
+                    )
+                    try:
+                        self.apply_mode(alt)
+                    except (camera_controls.CameraError, camera_controls.BusyError, HDError) as exc:
+                        self.log(f"fallback {MODE_LABELS[alt]} gagal: {exc}")
+                    self.samples.clear()
+                    self.band_samples.clear()
+                    self.controller.reset_window(time.monotonic())
+                    last_fps = 0.0
+                    last_luma = None
+
+                if now - self.last_state_write >= 0.4:
+                    self.write_state(now, last_fps, last_luma, last_banding)
+                    if last_banding is not None:
+                        detected = last_banding >= BANDING_LIMIT
+                        if detected != getattr(self, "banding_detected", False):
+                            self.banding_detected = detected
+                            self.log(
+                                "horizontal light banding terdeteksi "
+                                f"(score={last_banding:.2f}, anti-flicker 50 Hz aktif)"
+                                if detected else "horizontal light banding tidak terdeteksi"
+                            )
+
+                # Watch FFmpeg process.
+                rc = self.proc.poll()
+                if rc is not None:
+                    err = self.stop_ffmpeg()
+                    # Reader may have ended normally after duration; that's still an error
+                    # if we did not request stop/duration.
+                    raise HDError(f"Aliran FFmpeg berhenti (kode {rc}). {err[-400:]}".strip())
+                time.sleep(0.05)
+
+            # duration / signal exit
+            err = self.stop_ffmpeg()
+            if self.duration is None and not self.stop_event.is_set() and err:
+                self.log("ffmpeg: " + err[-300:])
+            return 0
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.log("Gagal | " + str(exc))
+            self.stop_ffmpeg()
+            return 1
+        finally:
+            self.stop_event.set()
+            if self.reader:
+                self.reader.stop_flag.set()
+            try:
+                STATE_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                self.restore_camera()
+            except Exception as exc:
+                self.log(f"peringatan saat memulihkan saved: {exc}")
+            try:
+                if self.lock_fd:
+                    fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_UN)
+                    self.lock_fd.close()
+            except OSError:
+                pass
+
+
+def _spawn_log_rotation() -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 512 * 1024:
+            LOG_FILE.replace(LOG_FILE_OLD)
+    except OSError:
+        pass
+
+
+def cmd_start(policy: Optional[str], sink: Optional[str]) -> int:
+    if policy is None:
+        policy = camera_controls.load_hd_policy()
+    existing = active_state()
+    if existing:
+        print(
+            "Sesi HD sudah aktif. | {} | {:.1f} fps".format(
+                existing.get("label", existing.get("profile")), float(existing.get("measured_fps") or 0)
+            )
+        )
+        return 1
+    # Fail fast with a useful message when loopback is absent, unless a test
+    # sink was explicitly requested.
+    if sink is None:
+        lb = find_loopback()
+        if not lb:
+            print(loopback_missing_message())
+            return 2
+    _spawn_log_rotation()
+    cmd = [sys.executable, str(HERE / "advan-workplus-camera"), "run", "--mode", policy]
+    if sink:
+        cmd += ["--sink", sink]
+    logf = open(LOG_FILE, "ab")
+    proc = subprocess.Popen(
+        cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True,
+    )
+    logf.close()
+    started = time.time()
+    deadline = started + 12.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        st = read_state()
+        if st and st.get("status") == "running" and int(st.get("pid") or 0) == proc.pid:
+            fps = float(st.get("measured_fps") or 0)
+            if fps > 0 or time.time() - started >= 3.0:
+                print(
+                    "OK HD {} | {} | target {} fps | {:.1f} fps terukur".format(
+                        st.get("mode"), st.get("label"), st.get("target_fps"), fps,
+                    )
+                )
+                return 0
+        time.sleep(0.15)
+    log_tail = ""
+    try:
+        log_tail = LOG_FILE.read_text(errors="replace")[-1200:].strip()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    print("Gagal memulai Advan WorkPlus Camera.")
+    if log_tail:
+        print(log_tail)
+    return 1
+
+
+def cmd_mode(policy: str) -> int:
+    """Save the virtual-camera policy; a running session picks it up live."""
+    try:
+        camera_controls.save_hd_policy(policy)
+    except ValueError as exc:
+        print(str(exc))
+        return 1
+    st = active_state()
+    if st:
+        camera_controls.send_hd_request(policy)
+        print(f"OK profil {policy} diminta (aktif)")
+    else:
+        print(f"OK profil {policy} disimpan")
+    return 0
+
+
+def cmd_stop() -> int:
+    st = read_state()
+    if not st or st.get("status") != "running":
+        try:
+            STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        print("HD tidak aktif.")
+        return 0
+    pid = int(st.get("pid") or 0)
+    if not _pid_is_hd(pid):
+        try:
+            STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        print("HD tidak aktif.")
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        print(f"Gagal menghentikan HD: {exc}")
+        return 1
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if not _pid_is_hd(pid):
+            try:
+                STATE_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            print("OK berhenti")
+            return 0
+        time.sleep(0.15)
+    print("HD belum berhenti. Coba lagi atau periksa hd.log.")
+    return 1
+
+
+def cmd_status(as_json: bool = False) -> int:
+    st = active_state()
+    if as_json:
+        print(json.dumps(st or {"status": "inactive"}))
+        return 0
+    if not st:
+        print("HD tidak aktif.")
+        return 0
+    print(
+        "Aktif | profil {} | {} | target {} fps | {:.1f} fps terukur (dibulatkan {}) | luma {}".format(
+            st.get("mode"), st.get("label"), st.get("target_fps"),
+            float(st.get("measured_fps") or 0),
+            st.get("display_fps", rounded_fps(float(st.get("measured_fps") or 0))),
+            st.get("luma"),
+        )
+    )
+    print(f"pid {st.get('pid')} | sink {st.get('sink')} | kamera {st.get('device')}")
+    return 0
+
+
+def cmd_check() -> int:
+    rc = 0
+    lb = find_loopback()
+    if lb:
+        label = _loopback_name(lb)
+        print(f"OK loopback: {lb} ({label or 'tanpa label'})")
+        if LOOPBACK_LABEL.lower() not in (label or "").lower():
+            print(
+                "Catatan: label loopback belum 'Advan WorkPlus Camera'. Jalankan sekali "
+                "(butuh sudo) agar aplikasi video call menampilkan nama tersebut:"
+            )
+            print("  sudo ~/.local/share/advan-workplus-camera/setup-loopback.sh")
+    else:
+        print("BELUM ADA loopback.")
+        print(loopback_missing_message())
+        rc = 1
+    try:
+        cam = camera_controls.find_camera()
+        print(f"OK kamera: {cam}")
+    except camera_controls.CameraError as exc:
+        print(f"KAMERA: {exc}")
+        rc = 1
+    for tool in ("ffmpeg", "v4l2-ctl"):
+        import shutil
+        path = shutil.which(tool)
+        print(f"{'OK' if path else 'HILANG'} {tool}: {path or '-'}")
+        if not path:
+            rc = 1
+    return rc
+
+
+def cmd_run(policy: str, sink: Optional[str], duration: Optional[float]) -> int:
+    camera = camera_controls.find_camera()
+    if sink:
+        sink_spec = sink
+    else:
+        devnode = find_loopback()
+        sink_spec = _sink_default(devnode)
+    session = HDSession(camera, sink_spec, policy, duration, LUMA_SCALE)
+
+    def _handle_signal(signum, frame):
+        session.stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+    try:
+        return session.run()
+    except AlreadyRunning as exc:
+        print(str(exc))
+        return 1
+    except (HDError, camera_controls.CameraError, camera_controls.BusyError) as exc:
+        print(f"Gagal | {exc}")
+        return 1
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="advan-workplus-camera",
+        description="Backend kamera virtual Advan WorkPlus Camera (auto good light 25 ↔ low light 15)",
+    )
+    sub = parser.add_subparsers(dest="command")
+    p_start = sub.add_parser("start", help="mulai kamera virtual di latar belakang")
+    p_start.add_argument("--mode", choices=camera_controls.HD_POLICIES, default=None,
+                         help="auto (default tersimpan) | 25/15 utama | 24/16 khusus uji")
+    p_start.add_argument("--sink", help=argparse.SUPPRESS)  # testing only
+
+    p_run = sub.add_parser("run", help="jalankan kamera virtual di foreground")
+    p_run.add_argument("--mode", choices=camera_controls.HD_POLICIES, default="auto")
+    p_run.add_argument("--sink", help="test sink: file:/path.mkv atau null (default: loopback)")
+    p_run.add_argument("--duration", type=float, default=None, help="berhenti otomatis setelah N detik (uji)")
+    p_mode = sub.add_parser("mode", help="ganti profil kamera virtual (live bila sedang aktif)")
+    p_mode.add_argument("policy", choices=camera_controls.HD_POLICIES)
+    sub.add_parser("stop", help="hentikan kamera virtual dan pulihkan kamera asli")
+    p_status = sub.add_parser("status", help="status kamera virtual")
+    p_status.add_argument("--json", action="store_true")
+    sub.add_parser("check", help="periksa loopback, kamera, dan ffmpeg")
+    args = parser.parse_args(argv)
+
+    if args.command == "start":
+        return cmd_start(args.mode, args.sink)
+    if args.command == "run":
+        return cmd_run(args.mode, args.sink, args.duration)
+    if args.command == "mode":
+        return cmd_mode(args.policy)
+    if args.command == "stop":
+        return cmd_stop()
+    if args.command == "status":
+        return cmd_status(args.json)
+    if args.command == "check":
+        return cmd_check()
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

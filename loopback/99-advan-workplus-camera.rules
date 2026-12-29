@@ -1,0 +1,2 @@
+# Allow the active local desktop session to access Advan WorkPlus Camera without root.
+ACTION=="add", SUBSYSTEM=="video4linux", ATTR{name}=="Advan WorkPlus Camera", TAG+="uaccess"
