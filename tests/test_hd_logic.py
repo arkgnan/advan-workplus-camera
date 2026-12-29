@@ -45,6 +45,12 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(kjhd.ALTERNATE["hd15"], "hd16")
         self.assertEqual(kjhd.ALTERNATE["hd16"], "hd15")
 
+    def test_reported_luma_switches_auto_to_low_light(self):
+        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 138.0, "dim_exit": 150.0})
+        c = kjhd.ModeController("auto", "hd25")
+        switches, _ = feed(c, 0.0, 8.0, 131.1)
+        self.assertEqual([mode for _, mode in switches], ["hd15"])
+
     def test_daemon_detection_accepts_only_unified_entrypoint(self):
         with patch.object(kjhd, "_pid_cmdline", return_value="python3 /opt/advan-workplus-camera run --mode auto"):
             self.assertTrue(kjhd._pid_is_hd(os.getpid()))
@@ -144,9 +150,12 @@ class ControllerTests(unittest.TestCase):
     def test_off_builds_unfiltered_virtual_stream(self):
         passthrough = kjhd.build_ffmpeg_cmd("/dev/video0", "v4l2:/dev/video10", "off")
         filtered = kjhd.build_ffmpeg_cmd("/dev/video0", "v4l2:/dev/video10", "hd25")
+        low_light = kjhd.build_ffmpeg_cmd("/dev/video0", "v4l2:/dev/video10", "hd15")
         graph = passthrough[passthrough.index("-filter_complex") + 1]
         self.assertNotIn("removegrain", graph)
         self.assertIn("removegrain", filtered[filtered.index("-filter_complex") + 1])
+        self.assertIn("colorbalance=rm=-0.10", low_light[low_light.index("-filter_complex") + 1])
+        self.assertIn("colorbalance=rm=-0.03", filtered[filtered.index("-filter_complex") + 1])
 
     def test_bright_fallback_target_and_lane_memory(self):
         c = kjhd.ModeController("auto", "hd25", self.TH)

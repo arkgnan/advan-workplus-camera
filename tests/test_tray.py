@@ -7,6 +7,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +53,9 @@ class TraySettingsTests(unittest.TestCase):
         self.assertEqual(tray_module.policy_label("auto", "bright"), "Auto (Good light)")
         self.assertEqual(tray_module.policy_label("auto", "dim"), "Auto (Low light)")
 
+    def test_preview_matches_unmirrored_virtual_camera(self):
+        self.assertEqual(tray_module.PREVIEW_FILTER, "hflip,scale=640:360")
+
     def test_header_contains_brand_profile_and_fps_without_duplicate_status(self):
         self.tray.hd_active = True
         self.tray.hd_state = {
@@ -65,11 +69,23 @@ class TraySettingsTests(unittest.TestCase):
         )
         self.tray.menu.popup(QPoint(0, 0))
         self.app.processEvents()
-        self.assertFalse(self.tray.toggle_action.isVisible())
+        self.assertTrue(self.tray.toggle_action.isVisible())
+        self.assertEqual(self.tray.toggle_action.text(), "Hentikan kamera virtual")
         self.tray.menu.close()
-        self.assertFalse(any("Kamera virtual aktif" in a.text() for a in self.tray.menu.actions()))
         self.assertEqual(self.tray.off_action.text(), "Tanpa tweak")
         self.assertIs(self.tray.mode_menu.actions()[0], self.tray.off_action)
+
+    def test_active_toggle_stops_virtual_camera(self):
+        self.tray.hd_active = True
+        self.tray.hd_state = {"mode": "auto"}
+        with patch.object(self.tray, "stop_hd") as stop:
+            self.tray.toggle_hd()
+        stop.assert_called_once_with()
+
+    def test_inactive_toggle_starts_virtual_camera(self):
+        with patch.object(self.tray, "start_hd") as start:
+            self.tray.toggle_hd()
+        start.assert_called_once_with(self.tray.last_active_policy)
 
 
 if __name__ == "__main__":

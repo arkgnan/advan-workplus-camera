@@ -64,13 +64,8 @@ LOG_FILE_OLD = CACHE_DIR / "hd.log.old"
 STAT_W, STAT_H = 64, 36
 STAT_SIZE = STAT_W * STAT_H
 
-# Quality filter.  Deliberately avoids the withdrawn Windows AO3 red-patch
-# recipe (vibrance + colortemperature 6000 + contrast 1.35 + RedBoost) and the
-# old heavy gamma-lift/filter chain that washed out low light and was too slow
-# to keep up with 25 fps on this laptop (causing false fps fallbacks).
-# It keeps the camera's natural/OBS-like contrast and colour, adds fast spatial
-# + mild temporal denoise (hqdn3d), and pulls skin reds down slightly
-# (colorbalance rm<0, saturation 0.98) without shifting the whole image.
+# Shared image cleanup; low-light adds a stronger red-midtones reduction based
+# on the user's side-by-side captures. Keep this conservative until rechecked.
 FILTER = (
     "format=yuv420p,"
     "removegrain=m0=4,"
@@ -80,12 +75,18 @@ FILTER = (
     "colorbalance=rm=-0.03:bm=0.015,"
     "unsharp=5:5:0.3:5:5:0"
 )
+LOW_LIGHT_FILTER = FILTER.replace(
+    "eq=contrast=1.03:saturation=0.98,"
+    "colorbalance=rm=-0.03:bm=0.015",
+    "eq=contrast=1.03:saturation=0.95,"
+    "colorbalance=rm=-0.10:bm=0.015",
+)
 
 # Center-region thresholds avoid a bright wall/lamp masking a dark face.
 # The tap is 64x36, and the central 50% x / 61% y region is used for Auto.
 THRESHOLDS = {
-    "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "122")),
-    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "136")),
+    "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "138")),
+    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "150")),
 }
 
 # hidden test hook, scales the luma used for decisions only
@@ -144,6 +145,12 @@ def rounded_fps(fps: float) -> int:
 
 def initial_mode_for(policy: str) -> str:
     return "off" if policy == "off" else INITIAL_MODE.get(policy, BRIGHT_MODES[0])
+
+
+def filter_for_mode(mode: str) -> Optional[str]:
+    if mode == "off":
+        return None
+    return LOW_LIGHT_FILTER if mode in DIM_MODES else FILTER
 
 
 def cadence_jitter(samples) -> float:
@@ -357,10 +364,11 @@ def build_ffmpeg_cmd(camera: str, sink: str, mode: str = "hd25") -> list[str]:
            "null"              -> discard main output (test)
     The gray luma stream is always written to stdout.
     """
+    image_filter = filter_for_mode(mode)
     fc = (
         f"[0:v]split=2[out][stat];[stat]scale={STAT_W}:{STAT_H}:flags=area,format=gray[gray]"
-        if mode == "off" else
-        f"[0:v]{FILTER},split=2[out][stat];"
+        if image_filter is None else
+        f"[0:v]{image_filter},split=2[out][stat];"
         f"[stat]scale={STAT_W}:{STAT_H}:flags=area,format=gray[gray]"
     )
     cmd = [
@@ -623,7 +631,7 @@ class HDSession:
             prev = self.controller.current
         try:
             self.apply_mode(target)
-            if (target == "off") != (prev == "off"):
+            if filter_for_mode(target) != filter_for_mode(prev):
                 self.restart_ffmpeg()
             return True
         except (camera_controls.CameraError, camera_controls.BusyError, HDError) as exc:
@@ -974,7 +982,7 @@ def cmd_start(policy: Optional[str], sink: Optional[str]) -> int:
         st = read_state()
         if st and st.get("status") == "running" and int(st.get("pid") or 0) == proc.pid:
             fps = float(st.get("measured_fps") or 0)
-            if fps > 0 or time.time() - started >= 3.0:
+            if fps > 0:
                 print(
                     "OK HD {} | {} | target {} fps | {:.1f} fps terukur".format(
                         st.get("mode"), st.get("label"), st.get("target_fps"), fps,
@@ -982,6 +990,16 @@ def cmd_start(policy: Optional[str], sink: Optional[str]) -> int:
                 )
                 return 0
         time.sleep(0.15)
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+    stale = read_state()
+    if stale and int(stale.get("pid") or 0) == proc.pid:
+        STATE_FILE.unlink(missing_ok=True)
     log_tail = ""
     try:
         log_tail = LOG_FILE.read_text(errors="replace")[-1200:].strip()
@@ -993,6 +1011,7 @@ def cmd_start(policy: Optional[str], sink: Optional[str]) -> int:
         except OSError:
             pass
     print("Gagal memulai Advan WorkPlus Camera.")
+    print("Tidak ada frame kamera yang terbaca saat startup; matikan kamera di Meet lalu coba Aktifkan lagi.")
     if log_tail:
         print(log_tail)
     return 1

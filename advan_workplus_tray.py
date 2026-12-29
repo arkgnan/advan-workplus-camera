@@ -36,6 +36,7 @@ TRAY_LOCK = camera_controls.CACHE_DIR / "tray.lock"
 AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "autostart" / "advan-workplus-camera.desktop"
 VIRTUAL_SIZE = (1280, 720)
 PREVIEW_SIZE = (640, 360)
+PREVIEW_FILTER = f"hflip,scale={PREVIEW_SIZE[0]}:{PREVIEW_SIZE[1]}"
 
 AUTO_LABELS = {
     "bright": "Auto (Good light)",
@@ -169,7 +170,7 @@ class Preview(QDialog):
             "-f", "v4l2", "-input_format", "yuyv422",
             "-video_size", f"{VIRTUAL_SIZE[0]}x{VIRTUAL_SIZE[1]}",
             "-framerate", "30", "-i", device,
-            "-vf", f"scale={PREVIEW_SIZE[0]}:{PREVIEW_SIZE[1]}",
+            "-vf", PREVIEW_FILTER,
             "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
         ])
 
@@ -313,11 +314,9 @@ class Tray:
             return
         if self.hd_active or hd_active_state() is not None:
             current = str((self.hd_state or {}).get("mode") or self.policy)
-            if current == "off":
-                self.select_policy(self.last_active_policy)
-            else:
-                self.last_active_policy = current if current in camera_controls.HD_POLICIES else "auto"
-                self.select_policy("off")
+            if current in camera_controls.HD_POLICIES and current != "off":
+                self.last_active_policy = current
+            self.stop_hd()
         else:
             self.start_hd(self.last_active_policy)
 
@@ -448,7 +447,8 @@ class Tray:
                 f"Advan WorkPlus Camera — {text}" if policy == "off"
                 else f"Advan WorkPlus Camera — {text} ({target} fps)"
             )
-            self.toggle_action.setVisible(False)
+            self.toggle_action.setText("Hentikan kamera virtual")
+            self.toggle_action.setVisible(True)
         elif self.hd_starting:
             self.header.setText("Advan WorkPlus Camera — menyalakan…")
             self.tray.setToolTip("Advan WorkPlus Camera — menyalakan kamera virtual…")
