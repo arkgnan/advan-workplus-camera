@@ -45,6 +45,11 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(kjhd.ALTERNATE["hd15"], "hd16")
         self.assertEqual(kjhd.ALTERNATE["hd16"], "hd15")
 
+    def test_dim_filter_lifts_midtones_with_highlight_weighting(self):
+        dim_filter = kjhd.filter_for_mode("hd15")
+        self.assertIn("gamma=1.25:gamma_weight=0.70", dim_filter)
+        self.assertEqual(kjhd.filter_for_mode("hd16"), dim_filter)
+
     def test_measured_luma_separates_dark_and_lit_lanes(self):
         self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 127.0, "dim_exit": 151.0})
         dark = kjhd.ModeController("auto", "hd25")

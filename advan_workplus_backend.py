@@ -78,7 +78,7 @@ FILTER = (
 LOW_LIGHT_FILTER = FILTER.replace(
     "eq=contrast=1.03:saturation=0.98,"
     "colorbalance=rm=-0.03:bm=0.015",
-    "eq=contrast=1.03:saturation=0.95,"
+    "eq=contrast=1.03:saturation=0.95:gamma=1.25:gamma_weight=0.70,"
     "colorbalance=rm=-0.10:bm=0.015",
 )
 

@@ -16,8 +16,12 @@ class CameraModeTests(unittest.TestCase):
         self.assertEqual(controls.HD_FALLBACK, {"bright": "hd24", "dim": "hd16"})
         self.assertEqual(
             {name: profile.exposure_time for name, profile in controls.HD_PROFILES.items()},
-            {"hd25": 400, "hd24": 417, "hd15": 667, "hd16": 625},
+            {"hd25": 400, "hd24": 417, "hd15": 800, "hd16": 800},
         )
+        self.assertEqual(controls.HD_PROFILES["hd15"].saturation, 112)
+        self.assertEqual(controls.HD_PROFILES["hd16"].saturation, 112)
+        self.assertEqual(controls.HD_PROFILES["hd15"].brightness, 48)
+        self.assertEqual(controls.HD_PROFILES["hd16"].brightness, 48)
         self.assertEqual(dict(controls.profile_controls(controls.HD_PROFILES["hd25"]))["auto_exposure"], 1)
 
     def test_profile_application_sets_then_reads_controls(self):

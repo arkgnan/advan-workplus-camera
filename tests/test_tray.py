@@ -83,6 +83,7 @@ class TraySettingsTests(unittest.TestCase):
         stop.assert_called_once_with()
 
     def test_inactive_toggle_starts_virtual_camera(self):
+        self.tray.hd_active = False
         with patch.object(tray_module, "hd_active_state", return_value=None), \
              patch.object(self.tray, "start_hd") as start:
             self.tray.toggle_hd()
