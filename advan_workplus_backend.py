@@ -85,8 +85,8 @@ LOW_LIGHT_FILTER = FILTER.replace(
 # Center-region thresholds avoid a bright wall/lamp masking a dark face.
 # The tap is 64x36, and the central 50% x / 61% y region is used for Auto.
 THRESHOLDS = {
-    "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "138")),
-    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "150")),
+    "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "127")),
+    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "151")),
 }
 
 # hidden test hook, scales the luma used for decisions only

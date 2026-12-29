@@ -45,11 +45,22 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(kjhd.ALTERNATE["hd15"], "hd16")
         self.assertEqual(kjhd.ALTERNATE["hd16"], "hd15")
 
-    def test_reported_luma_switches_auto_to_low_light(self):
-        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 138.0, "dim_exit": 150.0})
-        c = kjhd.ModeController("auto", "hd25")
-        switches, _ = feed(c, 0.0, 8.0, 131.1)
+    def test_measured_luma_separates_dark_and_lit_lanes(self):
+        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 127.0, "dim_exit": 151.0})
+        dark = kjhd.ModeController("auto", "hd25")
+        switches, t = feed(dark, 0.0, 8.0, 125.3)
         self.assertEqual([mode for _, mode in switches], ["hd15"])
+        switches, _ = feed(dark, t, t + 8.0, 147.4)
+        self.assertEqual(switches, [])
+        self.assertEqual(dark.current, "hd15")
+
+        lit = kjhd.ModeController("auto", "hd25")
+        switches, _ = feed(lit, 0.0, 8.0, 129.0)
+        self.assertEqual(switches, [])
+        self.assertEqual(lit.current, "hd25")
+        lit.current = "hd15"
+        switches, _ = feed(lit, 8.0, 16.0, 154.8)
+        self.assertEqual([mode for _, mode in switches], ["hd25"])
 
     def test_daemon_detection_accepts_only_unified_entrypoint(self):
         with patch.object(kjhd, "_pid_cmdline", return_value="python3 /opt/advan-workplus-camera run --mode auto"):

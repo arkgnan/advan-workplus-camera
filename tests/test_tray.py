@@ -83,9 +83,21 @@ class TraySettingsTests(unittest.TestCase):
         stop.assert_called_once_with()
 
     def test_inactive_toggle_starts_virtual_camera(self):
-        with patch.object(self.tray, "start_hd") as start:
+        with patch.object(tray_module, "hd_active_state", return_value=None), \
+             patch.object(self.tray, "start_hd") as start:
             self.tray.toggle_hd()
         start.assert_called_once_with(self.tray.last_active_policy)
+
+    def test_profile_actions_are_exclusive_and_selected_auto_cannot_uncheck(self):
+        self.assertTrue(self.tray.profile_group.isExclusive())
+        self.tray.hd_active = True
+        self.tray.hd_state = {"mode": "auto", "lane": "bright", "target_fps": 25}
+        auto = self.tray.mode_actions["auto"]
+        good = self.tray.mode_actions["25"]
+        auto.setChecked(True)
+        auto.trigger()
+        self.assertTrue(auto.isChecked())
+        self.assertFalse(good.isChecked())
 
 
 if __name__ == "__main__":

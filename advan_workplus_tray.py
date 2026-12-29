@@ -16,7 +16,7 @@ import camera_controls  # noqa: E402
 
 try:
     from PySide6.QtCore import QTimer, QThread, Qt, QUrl, Signal, QProcess
-    from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QPainter, QPixmap
+    from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QImage, QPainter, QPixmap
     from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QMessageBox, QSystemTrayIcon, QVBoxLayout
 except Exception as exc:  # pragma: no cover - only on systems without PySide6
     print(
@@ -231,6 +231,8 @@ class Tray:
         # Daily-use profiles: only Auto / Good light / Low light.
         self.mode_menu = QMenu("Profil kamera virtual", self.menu)
         self.mode_actions: dict[str, QAction] = {}
+        self.profile_group = QActionGroup(self.mode_menu)
+        self.profile_group.setExclusive(True)
         self.off_action = QAction("Tanpa tweak", self.menu)
         self.off_action.setCheckable(True)
         self.off_action.triggered.connect(lambda: self.select_policy("off"))
@@ -243,6 +245,7 @@ class Tray:
         ):
             act = QAction(label, self.menu)
             act.setCheckable(True)
+            self.profile_group.addAction(act)
             act.triggered.connect(lambda checked=False, p=policy: self.select_policy(p))
             self.mode_menu.addAction(act)
             self.mode_actions[policy] = act
