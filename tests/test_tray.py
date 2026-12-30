@@ -56,11 +56,22 @@ class TraySettingsTests(unittest.TestCase):
         self.assertEqual(tray_module.PREVIEW_FILTER, "hflip,scale=640:360")
 
     def test_tray_icon_marks_virtual_camera_active(self):
-        idle = tray_module.make_icon(False).pixmap(64, 64).toImage().pixelColor(52, 50)
-        active = tray_module.make_icon(True).pixmap(64, 64).toImage().pixelColor(52, 50)
-        self.assertNotEqual(idle, active)
-        self.assertGreater(active.red(), active.green())
-        self.assertEqual(active.alpha(), 255)
+        idle = tray_module.make_icon(False).pixmap(64, 64).toImage()
+        active = tray_module.make_icon(True).pixmap(64, 64).toImage()
+        red_pixels = lambda image: sum(
+            image.pixelColor(x, y).red() > 150 and image.pixelColor(x, y).green() < 80
+            for y in range(64) for x in range(64)
+        )
+        self.assertGreater(red_pixels(active), 200)
+        self.assertEqual(red_pixels(idle), 0)
+        for image in (idle, active):
+            light_pixels = sum(
+                image.pixelColor(x, y).red() > 210
+                and image.pixelColor(x, y).green() > 210
+                and image.pixelColor(x, y).alpha() > 0
+                for y in range(64) for x in range(64)
+            )
+            self.assertGreater(light_pixels, 100)
 
     def test_login_tray_does_not_start_virtual_camera(self):
         with patch.object(QTimer, "singleShot") as single_shot, \

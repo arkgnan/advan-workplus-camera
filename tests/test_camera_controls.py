@@ -18,6 +18,10 @@ class CameraModeTests(unittest.TestCase):
             {name: profile.exposure_time for name, profile in controls.HD_PROFILES.items()},
             {"hd25": 400, "hd24": 417, "hd15": 667, "hd16": 625},
         )
+        self.assertEqual(
+            {name: profile.gain for name, profile in controls.HD_PROFILES.items()},
+            {"hd25": 8, "hd24": 8, "hd15": 6, "hd16": 6},
+        )
         self.assertEqual(controls.HD_PROFILES["hd15"].saturation, 112)
         self.assertEqual(controls.HD_PROFILES["hd16"].saturation, 112)
         self.assertEqual(controls.HD_PROFILES["hd15"].brightness, 48)

@@ -71,12 +71,12 @@ FILTER = (
     "removegrain=m0=4,"
     "hqdn3d=2.2:1.8:3:2.5,"
     "boxblur=lr=0:lp=0:cr=2:cp=1,"
-    "eq=contrast=1.03:saturation=0.98,"
+    "eq=contrast=1.03:saturation=0.98:gamma=1.20:gamma_weight=0.70,"
     "colorbalance=rm=-0.06:bm=0.015,"
     "unsharp=5:5:0.3:5:5:0"
 )
 LOW_LIGHT_FILTER = FILTER.replace(
-    "eq=contrast=1.03:saturation=0.98,"
+    "eq=contrast=1.03:saturation=0.98:gamma=1.20:gamma_weight=0.70,"
     "colorbalance=rm=-0.06:bm=0.015",
     "eq=contrast=1.03:saturation=0.95:gamma=1.25:gamma_weight=0.70,"
     "colorbalance=rm=-0.12:bm=0.015",

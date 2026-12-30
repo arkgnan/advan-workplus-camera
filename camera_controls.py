@@ -56,10 +56,10 @@ PROFILE_BY_NAME = {
     "default": CameraProfile("default", 157, 0, 0, 32, 100, saturation=50),
 }
 HD_PROFILES = {
-    "hd25": CameraProfile("hd25", 400, 0, 32, 40, 120),
-    "hd24": CameraProfile("hd24", 417, 0, 32, 40, 120),
-    "hd15": CameraProfile("hd15", 667, 0, 48, 40, 120, saturation=112),
-    "hd16": CameraProfile("hd16", 625, 0, 48, 40, 120, saturation=112),
+    "hd25": CameraProfile("hd25", 400, 8, 32, 40, 120),
+    "hd24": CameraProfile("hd24", 417, 8, 32, 40, 120),
+    "hd15": CameraProfile("hd15", 667, 6, 48, 40, 120, saturation=112),
+    "hd16": CameraProfile("hd16", 625, 6, 48, 40, 120, saturation=112),
 }
 
 _CONTROL_FIELDS = (

@@ -132,6 +132,11 @@ def make_icon(active: bool = False) -> QIcon:
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     ink = QColor(80, 80, 80)
+    p.setPen(QPen(QColor(235, 235, 235), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(8, 19, 48, 34, 7, 7)
+    p.drawRoundedRect(22, 12, 16, 8, 3, 3)
+    p.drawEllipse(21, 25, 22, 22)
     p.setPen(QPen(ink, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawRoundedRect(8, 19, 48, 34, 7, 7)
@@ -139,7 +144,9 @@ def make_icon(active: bool = False) -> QIcon:
     p.drawEllipse(21, 25, 22, 22)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QColor(220, 38, 38) if active else ink)
-    p.drawEllipse(40, 38, 22, 22)
+    size = 22 if active else 14
+    offset = (40, 38) if active else (45, 43)
+    p.drawEllipse(offset[0], offset[1], size, size)
     p.end()
     return QIcon(pix)
 
