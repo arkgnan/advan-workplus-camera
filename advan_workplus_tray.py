@@ -16,7 +16,7 @@ import camera_controls  # noqa: E402
 
 try:
     from PySide6.QtCore import QTimer, QThread, Qt, QUrl, Signal, QProcess
-    from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QImage, QPainter, QPixmap
+    from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap
     from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QMessageBox, QSystemTrayIcon, QVBoxLayout
 except Exception as exc:  # pragma: no cover - only on systems without PySide6
     print(
@@ -126,24 +126,20 @@ class Worker(QThread):
         self.done.emit(rc, out, self.request, self.kind, self.notify_success)
 
 
-def make_icon() -> QIcon:
+def make_icon(active: bool = False) -> QIcon:
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    # camera body
+    ink = QColor(80, 80, 80)
+    p.setPen(QPen(ink, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(8, 19, 48, 34, 7, 7)
+    p.drawRoundedRect(22, 12, 16, 8, 3, 3)
+    p.drawEllipse(21, 25, 22, 22)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(38, 52, 74))
-    p.drawRoundedRect(5, 18, 54, 34, 8, 8)
-    p.drawRoundedRect(22, 11, 20, 10, 4, 4)
-    # lens
-    p.setBrush(QColor(37, 99, 235))
-    p.drawEllipse(18, 23, 28, 28)
-    p.setBrush(QColor(147, 197, 253))
-    p.drawEllipse(24, 29, 16, 16)
-    # recording dot
-    p.setBrush(QColor(248, 113, 113))
-    p.drawEllipse(48, 21, 7, 7)
+    p.setBrush(QColor(220, 38, 38) if active else ink)
+    p.drawEllipse(40, 38, 22, 22)
     p.end()
     return QIcon(pix)
 
@@ -208,7 +204,7 @@ class Tray:
         self.last_active_policy = self.policy if self.policy in camera_controls.HD_POLICIES and self.policy != "off" else "auto"
         self.preview: Preview | None = None
 
-        self.tray = QSystemTrayIcon(make_icon(), app)
+        self.tray = QSystemTrayIcon(make_icon(self.hd_active), app)
         self.tray.setToolTip("Advan WorkPlus Camera")
         self.menu = QMenu()
 
@@ -221,7 +217,7 @@ class Tray:
         self.preview_action = QAction("Buka preview", self.menu)
         self.preview_action.triggered.connect(self.open_preview)
         self.menu.addAction(self.preview_action)
-        self.autostart_action = QAction("Jalankan otomatis saat login", self.menu)
+        self.autostart_action = QAction("Tampilkan di systray saat login", self.menu)
         self.autostart_action.setCheckable(True)
         self.autostart_action.setChecked(AUTOSTART_FILE.is_file())
         self.autostart_action.toggled.connect(self.set_autostart)
@@ -235,7 +231,9 @@ class Tray:
         self.profile_group.setExclusive(True)
         self.off_action = QAction("Tanpa tweak", self.menu)
         self.off_action.setCheckable(True)
-        self.off_action.triggered.connect(lambda: self.select_policy("off"))
+        self.off_action.triggered.connect(
+            lambda checked: self.select_policy("off" if checked else "auto")
+        )
         self.mode_menu.addAction(self.off_action)
         self.mode_menu.addSeparator()
         for policy, label in (
@@ -281,10 +279,7 @@ class Tray:
         self.tray.show()
         self.poll_timer.start()
 
-        # One single app: at login the tray starts the virtual camera with the
-        # last selected policy (default Auto), unless already running.
-        if not self.hd_active and os.environ.get("ADVPW_CAMERA_NO_AUTOSTART") != "1":
-            QTimer.singleShot(350, self._autostart_hd)
+        # Login autostart launches tray only; camera activation stays explicit.
 
     # -- worker management --------------------------------------------------
     def _start_worker(self, args: list[str], request: str, kind: str,
@@ -303,14 +298,6 @@ class Tray:
     def _hd_args(self, *args: str) -> list[str]:
         return [sys.executable, str(HDCTL), *args]
 
-    def _autostart_hd(self) -> None:
-        if self.hd_active or self.hd_starting or self.busy:
-            return
-        if hd_active_state() is not None:
-            self.refresh_hd_state()
-            return
-        self.start_hd(self.policy, silent=True)
-
     # -- actions ------------------------------------------------------------
     def toggle_hd(self) -> None:
         if self.busy or self.hd_starting:
@@ -323,10 +310,9 @@ class Tray:
         else:
             self.start_hd(self.last_active_policy)
 
-    def start_hd(self, policy: str | None = None, silent: bool = False) -> None:
+    def start_hd(self, policy: str | None = None) -> None:
         if self.busy:
-            if not silent:
-                self.notify("Advan WorkPlus Camera", "Proses sebelumnya masih berjalan.")
+            self.notify("Advan WorkPlus Camera", "Proses sebelumnya masih berjalan.")
             return
         if self.hd_active:
             self.notify("Advan WorkPlus Camera", "Kamera virtual sudah aktif.")
@@ -335,7 +321,6 @@ class Tray:
             policy = self.policy
         self.policy = policy if policy in camera_controls.HD_POLICIES else "auto"
         self.hd_starting = True
-        self._start_silent = silent
         self._start_worker(
             self._hd_args("start", "--mode", self.policy),
             self.policy, "hd_start", False, timeout=20.0,
@@ -431,6 +416,7 @@ class Tray:
         st = hd_active_state()
         self.hd_state = st
         self.hd_active = st is not None
+        self.tray.setIcon(make_icon(self.hd_active))
         if self.hd_starting and st is not None:
             self.hd_starting = False
         self.update_ui()
@@ -458,7 +444,7 @@ class Tray:
             self.toggle_action.setText("Mengaktifkan kamera virtual…")
             self.toggle_action.setVisible(True)
         else:
-            self.header.setText("Advan WorkPlus Camera — kamera virtual berhenti")
+            self.header.setText("Advan WorkPlus Camera — Berhenti")
             self.tray.setToolTip("Advan WorkPlus Camera — kamera virtual berhenti")
             self.toggle_action.setText("Aktifkan kamera virtual")
             self.toggle_action.setVisible(True)
@@ -503,8 +489,7 @@ class Tray:
                 )
             else:
                 message = output[-800:] or "Gagal menyalakan kamera virtual."
-                silent = getattr(self, "_start_silent", False)
-                if not silent and ("loopback" in output.lower() or "belum tersedia" in output.lower()):
+                if "loopback" in output.lower() or "belum tersedia" in output.lower():
                     QMessageBox.warning(None, "Advan WorkPlus Camera", output)
                 elif message != self.last_error:
                     self.notify("Advan WorkPlus Camera", message)

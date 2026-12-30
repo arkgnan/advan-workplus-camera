@@ -72,21 +72,21 @@ FILTER = (
     "hqdn3d=2.2:1.8:3:2.5,"
     "boxblur=lr=0:lp=0:cr=2:cp=1,"
     "eq=contrast=1.03:saturation=0.98,"
-    "colorbalance=rm=-0.03:bm=0.015,"
+    "colorbalance=rm=-0.06:bm=0.015,"
     "unsharp=5:5:0.3:5:5:0"
 )
 LOW_LIGHT_FILTER = FILTER.replace(
     "eq=contrast=1.03:saturation=0.98,"
-    "colorbalance=rm=-0.03:bm=0.015",
+    "colorbalance=rm=-0.06:bm=0.015",
     "eq=contrast=1.03:saturation=0.95:gamma=1.25:gamma_weight=0.70,"
-    "colorbalance=rm=-0.10:bm=0.015",
+    "colorbalance=rm=-0.12:bm=0.015",
 )
 
 # Center-region thresholds avoid a bright wall/lamp masking a dark face.
 # The tap is 64x36, and the central 50% x / 61% y region is used for Auto.
 THRESHOLDS = {
     "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "127")),
-    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "151")),
+    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "150")),
 }
 
 # hidden test hook, scales the luma used for decisions only

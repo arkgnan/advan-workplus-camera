@@ -15,10 +15,9 @@ TMP = tempfile.TemporaryDirectory(prefix="advan-workplus-camera-tray-test-")
 os.environ["XDG_CONFIG_HOME"] = TMP.name
 os.environ["XDG_CACHE_HOME"] = str(Path(TMP.name) / "cache")
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-os.environ["ADVPW_CAMERA_NO_AUTOSTART"] = "1"
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
-from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtCore import QPoint, QTimer  # noqa: E402
 
 loader = importlib.machinery.SourceFileLoader("advan_workplus_tray_test", str(ROOT / "advan_workplus_tray.py"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -56,6 +55,23 @@ class TraySettingsTests(unittest.TestCase):
     def test_preview_matches_unmirrored_virtual_camera(self):
         self.assertEqual(tray_module.PREVIEW_FILTER, "hflip,scale=640:360")
 
+    def test_tray_icon_marks_virtual_camera_active(self):
+        idle = tray_module.make_icon(False).pixmap(64, 64).toImage().pixelColor(52, 50)
+        active = tray_module.make_icon(True).pixmap(64, 64).toImage().pixelColor(52, 50)
+        self.assertNotEqual(idle, active)
+        self.assertGreater(active.red(), active.green())
+        self.assertEqual(active.alpha(), 255)
+
+    def test_login_tray_does_not_start_virtual_camera(self):
+        with patch.object(QTimer, "singleShot") as single_shot, \
+             patch.object(tray_module, "hd_active_state", return_value=None):
+            tray = tray_module.Tray(self.app)
+        try:
+            single_shot.assert_not_called()
+        finally:
+            tray.poll_timer.stop()
+            tray.tray.hide()
+
     def test_header_contains_brand_profile_and_fps_without_duplicate_status(self):
         self.tray.hd_active = True
         self.tray.hd_state = {
@@ -74,6 +90,12 @@ class TraySettingsTests(unittest.TestCase):
         self.tray.menu.close()
         self.assertEqual(self.tray.off_action.text(), "Tanpa tweak")
         self.assertIs(self.tray.mode_menu.actions()[0], self.tray.off_action)
+
+    def test_stopped_header_is_concise(self):
+        self.tray.hd_active = False
+        self.tray.hd_starting = False
+        self.tray.update_ui()
+        self.assertEqual(self.tray.header.text(), "Advan WorkPlus Camera — Berhenti")
 
     def test_active_toggle_stops_virtual_camera(self):
         self.tray.hd_active = True
@@ -99,6 +121,18 @@ class TraySettingsTests(unittest.TestCase):
         auto.trigger()
         self.assertTrue(auto.isChecked())
         self.assertFalse(good.isChecked())
+
+    def test_unchecking_no_tweak_switches_back_to_auto(self):
+        self.tray.hd_active = True
+        self.tray.hd_state = {"mode": "auto"}
+        self.tray.off_action.setEnabled(True)
+        with patch.object(self.tray, "_start_worker") as start_worker:
+            self.tray.off_action.trigger()
+            self.assertEqual(start_worker.call_args.args[1:3], ("off", "hd_mode"))
+            self.tray.hd_state = {"mode": "off"}
+            self.tray.update_ui()
+            self.tray.off_action.trigger()
+        self.assertEqual(start_worker.call_args.args[1:3], ("auto", "hd_mode"))
 
 
 if __name__ == "__main__":

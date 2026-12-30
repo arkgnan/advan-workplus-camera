@@ -51,7 +51,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(kjhd.filter_for_mode("hd16"), dim_filter)
 
     def test_measured_luma_separates_dark_and_lit_lanes(self):
-        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 127.0, "dim_exit": 151.0})
+        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 127.0, "dim_exit": 150.0})
         dark = kjhd.ModeController("auto", "hd25")
         switches, t = feed(dark, 0.0, 8.0, 125.3)
         self.assertEqual([mode for _, mode in switches], ["hd15"])
@@ -170,8 +170,8 @@ class ControllerTests(unittest.TestCase):
         graph = passthrough[passthrough.index("-filter_complex") + 1]
         self.assertNotIn("removegrain", graph)
         self.assertIn("removegrain", filtered[filtered.index("-filter_complex") + 1])
-        self.assertIn("colorbalance=rm=-0.10", low_light[low_light.index("-filter_complex") + 1])
-        self.assertIn("colorbalance=rm=-0.03", filtered[filtered.index("-filter_complex") + 1])
+        self.assertIn("colorbalance=rm=-0.12", low_light[low_light.index("-filter_complex") + 1])
+        self.assertIn("colorbalance=rm=-0.06", filtered[filtered.index("-filter_complex") + 1])
 
     def test_bright_fallback_target_and_lane_memory(self):
         c = kjhd.ModeController("auto", "hd25", self.TH)
