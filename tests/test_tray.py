@@ -16,6 +16,7 @@ os.environ["XDG_CONFIG_HOME"] = TMP.name
 os.environ["XDG_CACHE_HOME"] = str(Path(TMP.name) / "cache")
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+from PySide6.QtGui import QColor, QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 from PySide6.QtCore import QPoint, QTimer  # noqa: E402
 
@@ -56,19 +57,27 @@ class TraySettingsTests(unittest.TestCase):
         self.assertEqual(tray_module.PREVIEW_FILTER, "hflip,scale=640:360")
 
     def test_tray_icon_marks_virtual_camera_active(self):
-        idle = tray_module.make_icon(False).pixmap(64, 64).toImage()
+        original = self.app.palette()
+        dark_palette = QPalette(original)
+        dark_palette.setColor(QPalette.ColorRole.Window, QColor(32, 32, 32))
+        self.app.setPalette(dark_palette)
+        idle_dark = tray_module.make_icon(False).pixmap(64, 64).toImage()
         active = tray_module.make_icon(True).pixmap(64, 64).toImage()
+        light_palette = QPalette(original)
+        light_palette.setColor(QPalette.ColorRole.Window, QColor(245, 245, 245))
+        self.app.setPalette(light_palette)
+        idle_light = tray_module.make_icon(False).pixmap(64, 64).toImage()
+        self.app.setPalette(original)
         red_pixels = lambda image: sum(
             image.pixelColor(x, y).red() > 150 and image.pixelColor(x, y).green() < 80
             for y in range(64) for x in range(64)
         )
         self.assertGreater(red_pixels(active), 200)
-        self.assertEqual(red_pixels(idle), 0)
-        inactive_center = idle.pixelColor(52, 50)
-        self.assertGreater(inactive_center.red(), 240)
-        self.assertGreater(inactive_center.green(), 240)
-        self.assertGreater(inactive_center.blue(), 240)
-        for image in (idle, active):
+        self.assertEqual(red_pixels(idle_dark), 0)
+        self.assertEqual(red_pixels(idle_light), 0)
+        self.assertGreater(idle_dark.pixelColor(52, 50).red(), 240)
+        self.assertLess(idle_light.pixelColor(52, 50).red(), 100)
+        for image in (idle_dark, idle_light, active):
             light_pixels = sum(
                 image.pixelColor(x, y).red() > 210
                 and image.pixelColor(x, y).green() > 210

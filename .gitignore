@@ -2,5 +2,6 @@
 __pycache__/
 *.py[cod]
 .tokensave/
+.serena/
 *.log
 tests/__pycache__/

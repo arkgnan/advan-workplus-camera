@@ -16,7 +16,7 @@ import camera_controls  # noqa: E402
 
 try:
     from PySide6.QtCore import QTimer, QThread, Qt, QUrl, Signal, QProcess
-    from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap
+    from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
     from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QMessageBox, QSystemTrayIcon, QVBoxLayout
 except Exception as exc:  # pragma: no cover - only on systems without PySide6
     print(
@@ -142,10 +142,9 @@ def make_icon(active: bool = False) -> QIcon:
     p.drawRoundedRect(8, 19, 48, 34, 7, 7)
     p.drawRoundedRect(22, 12, 16, 8, 3, 3)
     p.drawEllipse(21, 25, 22, 22)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(220, 38, 38) if active else QColor(255, 255, 255))
-    if not active:
-        p.setPen(QPen(ink, 2))
+    dark_theme = QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
+    p.setPen(Qt.PenStyle.NoPen if active else QPen(ink if dark_theme else QColor(235, 235, 235), 2))
+    p.setBrush(QColor(220, 38, 38) if active else QColor(255, 255, 255) if dark_theme else ink)
     size = 22 if active else 14
     offset = (40, 38) if active else (45, 43)
     p.drawEllipse(offset[0], offset[1], size, size)
