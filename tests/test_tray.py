@@ -64,6 +64,10 @@ class TraySettingsTests(unittest.TestCase):
         )
         self.assertGreater(red_pixels(active), 200)
         self.assertEqual(red_pixels(idle), 0)
+        inactive_center = idle.pixelColor(52, 50)
+        self.assertGreater(inactive_center.red(), 240)
+        self.assertGreater(inactive_center.green(), 240)
+        self.assertGreater(inactive_center.blue(), 240)
         for image in (idle, active):
             light_pixels = sum(
                 image.pixelColor(x, y).red() > 210

@@ -47,12 +47,20 @@ class ControllerTests(unittest.TestCase):
 
     def test_dim_filter_lifts_midtones_with_highlight_weighting(self):
         dim_filter = kjhd.filter_for_mode("hd15")
-        self.assertIn("gamma=1.25:gamma_weight=0.70", dim_filter)
+        self.assertIn("gamma=1.55:gamma_weight=0.85", dim_filter)
         self.assertEqual(kjhd.filter_for_mode("hd16"), dim_filter)
-        self.assertIn("gamma=1.20:gamma_weight=0.70", kjhd.filter_for_mode("hd25"))
+        self.assertIn("gamma=1.45:gamma_weight=0.85", kjhd.filter_for_mode("hd25"))
+
+    def test_denoise_and_red_midtones_scale_with_light_lane(self):
+        bright = kjhd.filter_for_mode("hd25")
+        dim = kjhd.filter_for_mode("hd15")
+        self.assertIn("hqdn3d=2.4:2.8:3.2:3.6", bright)
+        self.assertIn("hqdn3d=2.8:3.8:4.0:5.0", dim)
+        self.assertIn("colorbalance=rm=-0.12:bm=0.015:pl=1", bright)
+        self.assertIn("colorbalance=rm=-0.20:bm=0.015:pl=1", dim)
 
     def test_measured_luma_separates_dark_and_lit_lanes(self):
-        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 127.0, "dim_exit": 150.0})
+        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 127.0, "dim_exit": 151.0})
         dark = kjhd.ModeController("auto", "hd25")
         switches, t = feed(dark, 0.0, 8.0, 125.3)
         self.assertEqual([mode for _, mode in switches], ["hd15"])
@@ -171,8 +179,8 @@ class ControllerTests(unittest.TestCase):
         graph = passthrough[passthrough.index("-filter_complex") + 1]
         self.assertNotIn("removegrain", graph)
         self.assertIn("removegrain", filtered[filtered.index("-filter_complex") + 1])
-        self.assertIn("colorbalance=rm=-0.12", low_light[low_light.index("-filter_complex") + 1])
-        self.assertIn("colorbalance=rm=-0.06", filtered[filtered.index("-filter_complex") + 1])
+        self.assertIn("colorbalance=rm=-0.20:bm=0.015:pl=1", low_light[low_light.index("-filter_complex") + 1])
+        self.assertIn("colorbalance=rm=-0.12:bm=0.015:pl=1", filtered[filtered.index("-filter_complex") + 1])
 
     def test_bright_fallback_target_and_lane_memory(self):
         c = kjhd.ModeController("auto", "hd25", self.TH)

@@ -143,7 +143,9 @@ def make_icon(active: bool = False) -> QIcon:
     p.drawRoundedRect(22, 12, 16, 8, 3, 3)
     p.drawEllipse(21, 25, 22, 22)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(220, 38, 38) if active else ink)
+    p.setBrush(QColor(220, 38, 38) if active else QColor(255, 255, 255))
+    if not active:
+        p.setPen(QPen(ink, 2))
     size = 22 if active else 14
     offset = (40, 38) if active else (45, 43)
     p.drawEllipse(offset[0], offset[1], size, size)

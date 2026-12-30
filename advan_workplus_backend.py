@@ -64,29 +64,31 @@ LOG_FILE_OLD = CACHE_DIR / "hd.log.old"
 STAT_W, STAT_H = 64, 36
 STAT_SIZE = STAT_W * STAT_H
 
-# Shared image cleanup; low-light adds a stronger red-midtones reduction based
-# on the user's side-by-side captures. Keep this conservative until rechecked.
+# Shared cleanup; low-light gets stronger chroma denoise and red-midtones trim.
 FILTER = (
     "format=yuv420p,"
     "removegrain=m0=4,"
-    "hqdn3d=2.2:1.8:3:2.5,"
+    "hqdn3d=2.4:2.8:3.2:3.6,"
     "boxblur=lr=0:lp=0:cr=2:cp=1,"
-    "eq=contrast=1.03:saturation=0.98:gamma=1.20:gamma_weight=0.70,"
-    "colorbalance=rm=-0.06:bm=0.015,"
+    "eq=contrast=1.03:saturation=0.98:gamma=1.45:gamma_weight=0.85,"
+    "colorbalance=rm=-0.12:bm=0.015:pl=1,"
     "unsharp=5:5:0.3:5:5:0"
 )
 LOW_LIGHT_FILTER = FILTER.replace(
-    "eq=contrast=1.03:saturation=0.98:gamma=1.20:gamma_weight=0.70,"
-    "colorbalance=rm=-0.06:bm=0.015",
-    "eq=contrast=1.03:saturation=0.95:gamma=1.25:gamma_weight=0.70,"
-    "colorbalance=rm=-0.12:bm=0.015",
+    "hqdn3d=2.4:2.8:3.2:3.6,",
+    "hqdn3d=2.8:3.8:4.0:5.0,",
+).replace(
+    "eq=contrast=1.03:saturation=0.98:gamma=1.45:gamma_weight=0.85,"
+    "colorbalance=rm=-0.12:bm=0.015:pl=1",
+    "eq=contrast=1.03:saturation=0.95:gamma=1.55:gamma_weight=0.85,"
+    "colorbalance=rm=-0.20:bm=0.015:pl=1",
 )
 
 # Center-region thresholds avoid a bright wall/lamp masking a dark face.
 # The tap is 64x36, and the central 50% x / 61% y region is used for Auto.
 THRESHOLDS = {
     "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "127")),
-    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "150")),
+    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "151")),
 }
 
 # hidden test hook, scales the luma used for decisions only
