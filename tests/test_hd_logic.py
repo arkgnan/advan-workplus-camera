@@ -172,6 +172,33 @@ class ControllerTests(unittest.TestCase):
         frame = bytes(20 if 16 <= x < 48 else 240 for _y in range(36) for x in range(64))
         self.assertLess(kjhd.center_luma(frame), 21.0)
 
+    def test_idle_slate_is_black_yuyv_with_crossed_glyph(self):
+        frame = kjhd.idle_slate(64, 36)
+        self.assertEqual(len(frame), 64 * 36 * 2)
+        self.assertEqual(frame[1], 128)
+        self.assertEqual(frame[3], 128)
+        self.assertEqual(min(frame[0::2]), 16)
+        self.assertGreater(max(frame[0::2]), 16)
+
+    def test_persistent_writer_and_camera_capture_are_separate_pipelines(self):
+        writer = kjhd.build_loopback_writer_cmd("/dev/video10")
+        capture = kjhd.build_capture_cmd("/dev/video0", "hd25")
+        self.assertEqual(writer[writer.index("-f", writer.index("-i") + 2) + 1], "v4l2")
+        self.assertEqual(writer[-1], "/dev/video10")
+        self.assertIn("pipe:0", writer)
+        self.assertIn("pipe:1", capture)
+        self.assertNotIn("/dev/video10", capture)
+        self.assertIn("hqdn3d=2.4:2.8:3.2:3.6", capture[capture.index("-vf") + 1])
+
+    def test_idle_daemon_start_does_not_probe_physical_camera(self):
+        with patch.object(kjhd, "find_loopback", return_value="/dev/video10"), \
+             patch.object(kjhd.camera_controls, "find_camera") as find_camera, \
+             patch.object(kjhd, "HDSession") as session:
+            session.return_value.run.return_value = 0
+            self.assertEqual(kjhd.cmd_run("25", None, None), 0)
+        find_camera.assert_not_called()
+        session.assert_called_once_with(None, "v4l2:/dev/video10", "25", None, kjhd.LUMA_SCALE)
+
     def test_off_builds_unfiltered_virtual_stream(self):
         passthrough = kjhd.build_ffmpeg_cmd("/dev/video0", "v4l2:/dev/video10", "off")
         filtered = kjhd.build_ffmpeg_cmd("/dev/video0", "v4l2:/dev/video10", "hd25")
@@ -180,6 +207,11 @@ class ControllerTests(unittest.TestCase):
         self.assertNotIn("removegrain", graph)
         self.assertIn("removegrain", filtered[filtered.index("-filter_complex") + 1])
         self.assertIn("colorbalance=rm=-0.20:bm=0.015:pl=1", low_light[low_light.index("-filter_complex") + 1])
+        self.assertIn("eq=contrast=1.08:saturation=0.95:gamma=1.55", low_light[low_light.index("-filter_complex") + 1])
+        self.assertIn("eq=contrast=1.03:saturation=0.98:gamma=1.45", filtered[filtered.index("-filter_complex") + 1])
+        self.assertIn("hqdn3d=2.8:3.8:4.0:5.0", low_light[low_light.index("-filter_complex") + 1])
+        self.assertIn("unsharp=5:5:0.45:5:5:0", low_light[low_light.index("-filter_complex") + 1])
+        self.assertIn("unsharp=5:5:0.3:5:5:0", filtered[filtered.index("-filter_complex") + 1])
         self.assertIn("colorbalance=rm=-0.12:bm=0.015:pl=1", filtered[filtered.index("-filter_complex") + 1])
 
     def test_bright_fallback_target_and_lane_memory(self):

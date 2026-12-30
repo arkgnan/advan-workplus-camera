@@ -56,6 +56,7 @@ LOOPBACK_LABEL = "Advan WorkPlus Camera"
 DEFAULT_LOOPBACK_NR = os.environ.get("ADVPW_CAMERA_VIDEO_NR", "10")
 CACHE_DIR = camera_controls.CACHE_DIR
 STATE_FILE = CACHE_DIR / "hd-state.json"
+ACTION_FILE = CACHE_DIR / "hd-action.json"
 LOCK_FILE = CACHE_DIR / "hd.lock"
 LOG_FILE = CACHE_DIR / "hd.log"
 LOG_FILE_OLD = CACHE_DIR / "hd.log.old"
@@ -63,6 +64,37 @@ LOG_FILE_OLD = CACHE_DIR / "hd.log.old"
 # Static luma tap size (bytes per frame = 64*36 = 2304).
 STAT_W, STAT_H = 64, 36
 STAT_SIZE = STAT_W * STAT_H
+FRAME_W, FRAME_H = 1280, 720
+FRAME_SIZE = FRAME_W * FRAME_H * 2
+
+def idle_slate(width: int = FRAME_W, height: int = FRAME_H) -> bytes:
+    """Black YUYV frame with simple crossed-camera glyph; no branding text."""
+    frame = bytearray([16, 128]) * (width * height)
+    # Draw centered outlined camera body and crossed diagonal, neutral white.
+    cx, cy, scale = width // 2, height // 2, max(4, min(width, height) // 24)
+    def pixel(x: int, y: int) -> None:
+        if 0 <= x < width and 0 <= y < height:
+            i = (y * width + x) * 2
+            frame[i] = 200
+    def line(x0: int, y0: int, x1: int, y1: int) -> None:
+        dx, dy = abs(x1 - x0), abs(y1 - y0)
+        sx, sy = (1 if x0 < x1 else -1), (1 if y0 < y1 else -1)
+        err = dx - dy
+        while True:
+            pixel(x0, y0)
+            if x0 == x1 and y0 == y1: break
+            e2 = 2 * err
+            if e2 > -dy: err -= dy; x0 += sx
+            if e2 < dx: err += dx; y0 += sy
+    left, right, top, bottom = cx - 3*scale, cx + 3*scale, cy - 2*scale, cy + 2*scale
+    line(left, top, right, top); line(left, bottom, right, bottom)
+    line(left, top, left, bottom); line(right, top, right, bottom)
+    line(right, cy-scale, right+2*scale, cy-2*scale)
+    line(right+2*scale, cy-2*scale, right+2*scale, cy+2*scale)
+    line(right+2*scale, cy+2*scale, right, cy+scale)
+    line(cx-3*scale, cy-3*scale, cx+3*scale, cy+3*scale)
+    line(cx+3*scale, cy-3*scale, cx-3*scale, cy+3*scale)
+    return bytes(frame)
 
 # Shared cleanup; low-light gets stronger chroma denoise and red-midtones trim.
 FILTER = (
@@ -80,8 +112,11 @@ LOW_LIGHT_FILTER = FILTER.replace(
 ).replace(
     "eq=contrast=1.03:saturation=0.98:gamma=1.45:gamma_weight=0.85,"
     "colorbalance=rm=-0.12:bm=0.015:pl=1",
-    "eq=contrast=1.03:saturation=0.95:gamma=1.55:gamma_weight=0.85,"
+    "eq=contrast=1.08:saturation=0.95:gamma=1.55:gamma_weight=0.85,"
     "colorbalance=rm=-0.20:bm=0.015:pl=1",
+).replace(
+    "unsharp=5:5:0.3:5:5:0",
+    "unsharp=5:5:0.45:5:5:0",
 )
 
 # Center-region thresholds avoid a bright wall/lamp masking a dark face.
@@ -261,6 +296,12 @@ def read_state() -> Optional[dict]:
         return None
 
 
+def send_action(action: str) -> int:
+    request_id = time.time_ns()
+    _atomic_write_json(ACTION_FILE, {"action": action, "id": request_id})
+    return request_id
+
+
 def _pid_cmdline(pid: int) -> str:
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
@@ -397,6 +438,37 @@ def build_ffmpeg_cmd(camera: str, sink: str, mode: str = "hd25") -> list[str]:
     cmd += ["-map", "[gray]", "-fps_mode", "passthrough",
             "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
     return cmd
+
+
+def build_capture_cmd(camera: str, mode: str) -> list[str]:
+    """Capture/filter camera frames for relay; virtual-device writer stays open."""
+    image_filter = filter_for_mode(mode)
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-f", "v4l2", "-input_format", "mjpeg", "-video_size", camera_controls.CAPTURE_SIZE,
+        "-framerate", "30", "-i", camera,
+    ]
+    if image_filter:
+        cmd += ["-vf", image_filter]
+    return cmd + ["-fps_mode", "passthrough", "-pix_fmt", "yuyv422", "-f", "rawvideo", "pipe:1"]
+
+
+def build_loopback_writer_cmd(device: str) -> list[str]:
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-f", "rawvideo", "-pixel_format", "yuyv422", "-video_size", f"{FRAME_W}x{FRAME_H}",
+        "-framerate", "30", "-use_wallclock_as_timestamps", "1", "-i", "pipe:0",
+        "-fps_mode", "passthrough", "-pix_fmt", "yuyv422", "-f", "v4l2", device,
+    ]
+
+
+def write_all(stream, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = stream.write(view)
+        if not written:
+            raise BrokenPipeError("stream closed during frame write")
+        view = view[written:]
 
 
 def _sink_default(devnode: Optional[str]) -> str:
@@ -566,14 +638,14 @@ class ModeController:
 
 
 class HDSession:
-    def __init__(self, camera: str, sink: str, policy: str, duration: Optional[float],
+    def __init__(self, camera: Optional[str], sink: str, policy: str, duration: Optional[float],
                  luma_scale: float):
         self.camera = camera
         self.sink = sink
         self.policy = policy
         self.duration = duration
         self.luma_scale = luma_scale
-        self.saved_profile = camera_controls.load_profile()
+        self.saved_profile = camera_controls.load_profile() if camera else None
         self.start_mode = initial_mode_for(policy)
         self.controller = ModeController(policy, self.start_mode)
         self.mode_since = time.monotonic()
@@ -592,6 +664,10 @@ class HDSession:
         self.last_log = ""
         self.last_error: Optional[str] = None
         self.lock_fd = None
+        self.writer: Optional[subprocess.Popen] = None
+        self.relay_stop = threading.Event()
+        self.active = False
+        self.last_action_id = None
 
     # -- lock ---------------------------------------------------------------
     def acquire_lock(self) -> None:
@@ -681,6 +757,8 @@ class HDSession:
             lane = LANE.get(self.controller.current, "off")
             data = {
                 "status": "running",
+                "camera_active": self.active,
+                "action_id": self.last_action_id,
                 "pid": os.getpid(),
                 "started": _now_iso(),
                 "mode": self.policy,
@@ -705,14 +783,17 @@ class HDSession:
 
     # -- process management -------------------------------------------------
     def start_ffmpeg(self) -> None:
-        cmd = build_ffmpeg_cmd(self.camera, self.sink, self.controller.current)
+        cmd = (build_capture_cmd(self.camera, self.controller.current)
+               if self.sink.startswith("v4l2:") else
+               build_ffmpeg_cmd(self.camera, self.sink, self.controller.current))
         self.log("ffmpeg: " + " ".join(cmd))
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL, bufsize=STAT_SIZE,
         )
-        self.reader = StatsReader(self.proc.stdout, self.q)
-        self.reader.start()
+        if not self.sink.startswith("v4l2:"):
+            self.reader = StatsReader(self.proc.stdout, self.q)
+            self.reader.start()
 
     def stop_ffmpeg(self) -> str:
         if not self.proc:
@@ -734,9 +815,18 @@ class HDSession:
                 err = proc.stderr.read().decode("utf-8", "replace").strip()
         except Exception:
             pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+        self.proc = None
         return err
 
     def restore_camera(self) -> None:
+        if not self.camera or not self.saved_profile:
+            return
         profile = camera_controls.PROFILE_BY_NAME.get(self.saved_profile) or camera_controls.PROFILE_BY_NAME["natural"]
         for attempt in range(4):
             try:
@@ -753,8 +843,243 @@ class HDSession:
             else:
                 return
 
+    def relay_frames(self) -> None:
+        """Feed one persistent loopback writer from camera frames or idle slate."""
+        assert self.writer is not None and self.writer.stdin is not None
+        slate = idle_slate()
+        next_idle = time.monotonic()
+        while not self.relay_stop.is_set():
+            proc = self.proc if self.active else None
+            if proc is not None and proc.stdout is not None:
+                try:
+                    frame = proc.stdout.read(FRAME_SIZE)
+                except (OSError, ValueError):
+                    frame = b""
+                if len(frame) != FRAME_SIZE:
+                    time.sleep(0.01)
+                    continue
+                try:
+                    write_all(self.writer.stdin, frame)
+                except (BrokenPipeError, OSError) as exc:
+                    self.last_error = f"Loopback writer berhenti: {exc}"
+                    self.stop_event.set()
+                    return
+                gray = bytes(
+                    frame[((y * FRAME_H // STAT_H) * FRAME_W + x * FRAME_W // STAT_W) * 2]
+                    for y in range(STAT_H) for x in range(STAT_W)
+                )
+                rows = [sum(gray[y * STAT_W:(y + 1) * STAT_W]) / STAT_W for y in range(STAT_H)]
+                now = time.monotonic()
+                self.q.put((now, center_luma(gray), row_banding(gray),
+                            0.0 if self.prev_luma_rows is None else
+                            sum(abs(a - b) for a, b in zip(rows, self.prev_luma_rows)) / STAT_H))
+                self.prev_luma_rows = rows
+                continue
+            try:
+                write_all(self.writer.stdin, slate)
+            except (BrokenPipeError, OSError) as exc:
+                self.last_error = f"Loopback writer berhenti: {exc}"
+                self.stop_event.set()
+                return
+            next_idle += 1 / 30
+            self.relay_stop.wait(max(0, next_idle - time.monotonic()))
+
+    def _activate(self) -> None:
+        if self.active:
+            return
+        self.camera = camera_controls.find_camera()
+        self.saved_profile = camera_controls.load_profile()
+        self.controller.current = self.start_mode = initial_mode_for(self.policy)
+        try:
+            self.apply_mode(self.start_mode)
+            time.sleep(0.25)
+            self.start_ffmpeg()
+            self.active = True
+            self.mode_since = time.monotonic()
+            self.samples.clear()
+            self.band_samples.clear()
+            self.motion_samples.clear()
+            self.prev_luma_rows = None
+            self.log("kamera fisik aktif; loopback tetap tersambung")
+        except Exception:
+            self.restore_camera()
+            self.camera = None
+            self.saved_profile = None
+            raise
+
+    def _deactivate(self) -> None:
+        if not self.active and not self.proc:
+            return
+        self.stop_ffmpeg()
+        self.active = False
+        self.restore_camera()
+        self.camera = None
+        self.saved_profile = None
+        self.samples.clear()
+        self.band_samples.clear()
+        self.motion_samples.clear()
+        self.prev_luma_rows = None
+        self.log("kamera fisik berhenti; slate idle dikirim")
+
+    def run_persistent(self) -> int:
+        """Keep loopback advertised; access physical camera only after activate."""
+        self.acquire_lock()
+        camera_controls.clear_hd_request()
+        ACTION_FILE.unlink(missing_ok=True)
+        STATE_FILE.unlink(missing_ok=True)
+        device = self.sink.split(":", 1)[1]
+        self.writer = subprocess.Popen(
+            build_loopback_writer_cmd(device), stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=FRAME_SIZE,
+        )
+        time.sleep(0.5)
+        if self.writer.poll() is not None:
+            raise HDError(f"Loopback writer berhenti (kode {self.writer.returncode}).")
+        relay = threading.Thread(target=self.relay_frames, daemon=True, name="camera-relay")
+        relay.start()
+        self.started_at = time.monotonic()
+        self.controller.current = "off"
+        self.active = False
+        last_fps = 0.0
+        last_luma = None
+        last_banding = None
+        action_id = None
+        try:
+            while not self.stop_event.is_set():
+                now = time.monotonic()
+                try:
+                    action = json.loads(ACTION_FILE.read_text())
+                except (OSError, ValueError):
+                    action = None
+                if action and action.get("id") != action_id:
+                    action_id = action.get("id")
+                    self.last_action_id = action_id
+                    if action.get("action") == "activate":
+                        try:
+                            self._activate()
+                        except (camera_controls.CameraError, camera_controls.BusyError, HDError, OSError) as exc:
+                            self.last_error = str(exc)
+                            self.log(f"Aktivasi gagal: {exc}")
+                    elif action.get("action") == "deactivate":
+                        self._deactivate()
+                        last_fps = 0.0
+                        last_luma = last_banding = None
+                    elif action.get("action") == "shutdown":
+                        self.stop_event.set()
+                        break
+
+                if now - self.last_policy_check >= 0.4:
+                    self.last_policy_check = now
+                    req = camera_controls.read_hd_request()
+                    if req and req.get("id") != self.last_request_id:
+                        self.last_request_id = req.get("id")
+                        requested = req.get("policy")
+                        if requested and requested != self.policy:
+                            if self.active:
+                                if self.change_policy(requested, now):
+                                    last_fps = 0.0
+                                    last_luma = None
+                            else:
+                                self.policy = requested
+                                self.controller = ModeController(requested, initial_mode_for(requested))
+                                self.start_mode = self.controller.current
+
+                while True:
+                    try:
+                        ts, luma, banding, motion = self.q.get_nowait()
+                    except queue.Empty:
+                        break
+                    self.samples.append((ts, luma))
+                    self.band_samples.append((ts, banding))
+                    self.motion_samples.append((ts, motion))
+                    if self.active:
+                        self.controller.add(ts, luma * self.luma_scale)
+                cutoff = now - 2.0
+                while self.samples and self.samples[0][0] < cutoff:
+                    self.samples.popleft()
+                while self.band_samples and self.band_samples[0][0] < cutoff:
+                    self.band_samples.popleft()
+                while self.motion_samples and self.motion_samples[0][0] < cutoff:
+                    self.motion_samples.popleft()
+                if self.active and len(self.samples) >= 2:
+                    span = self.samples[-1][0] - self.samples[0][0]
+                    last_fps = (len(self.samples) - 1) / span if span > 0.15 else 0.0
+                    last_luma = sum(v for _, v in self.samples) / len(self.samples)
+                    last_banding = sum(v for _, v in self.band_samples) / len(self.band_samples)
+                    new_mode = self.controller.evaluate(now) if self.policy == "auto" else None
+                    if new_mode:
+                        self.switch_mode(new_mode, now)
+                        self.samples.clear()
+                        self.band_samples.clear()
+                        self.controller.reset_window(time.monotonic())
+                    if len(self.samples) >= 8:
+                        jitter = cadence_jitter(self.samples)
+                        flicker = luma_flicker(self.samples)
+                        motion = sum(v for _, v in self.motion_samples) / max(1, len(self.motion_samples))
+                        if motion > 7.0:
+                            flicker = 0.0
+                    else:
+                        jitter = flicker = 0.0
+                    result = self.controller.fallback_candidate(
+                        last_fps, now - self.mode_since, jitter=jitter, flicker=flicker,
+                    )
+                    if result:
+                        alt, reason = result
+                        current = self.controller.current
+                        self.controller.mark_fallback(alt)
+                        self.log(f"{MODE_LABELS[current]} fallback otomatis -> {MODE_LABELS[alt]} ({reason})")
+                        try:
+                            self.apply_mode(alt)
+                        except (camera_controls.CameraError, camera_controls.BusyError, HDError) as exc:
+                            self.log(f"fallback {MODE_LABELS[alt]} gagal: {exc}")
+                        self.samples.clear()
+                        self.band_samples.clear()
+                        self.controller.reset_window(time.monotonic())
+                    if self.proc and self.proc.poll() is not None:
+                        self.last_error = "Capture FFmpeg berhenti."
+                        self._deactivate()
+                        last_fps = 0.0
+                        last_luma = last_banding = None
+                if now - self.last_state_write >= 0.4:
+                    self.write_state(now, last_fps, last_luma, last_banding)
+                    state = read_state() or {}
+                    state["camera_active"] = self.active
+                    if self.last_error:
+                        state["error"] = self.last_error
+                    _atomic_write_json(STATE_FILE, state)
+                if self.writer.poll() is not None:
+                    raise HDError(f"Loopback writer berhenti (kode {self.writer.returncode}).")
+                time.sleep(0.03)
+            return 0
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.log(f"Gagal | {exc}")
+            return 1
+        finally:
+            self._deactivate()
+            self.relay_stop.set()
+            if self.writer.poll() is None:
+                self.writer.terminate()
+                try:
+                    self.writer.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.writer.kill()
+                    self.writer.wait()
+            try:
+                self.writer.stdin.close()
+            except (AttributeError, OSError):
+                pass
+            relay.join(timeout=2)
+            STATE_FILE.unlink(missing_ok=True)
+            ACTION_FILE.unlink(missing_ok=True)
+            if self.lock_fd:
+                fcntl.flock(self.lock_fd.fileno(), fcntl.LOCK_UN)
+                self.lock_fd.close()
+
     # -- main loop ----------------------------------------------------------
     def run(self) -> int:
+        if self.sink.startswith("v4l2:") and self.duration is None:
+            return self.run_persistent()
         self.acquire_lock()
         # A request left over from a previous session must not override an
         # explicit --mode (e.g. CLI testing with --mode 25).
@@ -983,14 +1308,8 @@ def cmd_start(policy: Optional[str], sink: Optional[str]) -> int:
             break
         st = read_state()
         if st and st.get("status") == "running" and int(st.get("pid") or 0) == proc.pid:
-            fps = float(st.get("measured_fps") or 0)
-            if fps > 0:
-                print(
-                    "OK HD {} | {} | target {} fps | {:.1f} fps terukur".format(
-                        st.get("mode"), st.get("label"), st.get("target_fps"), fps,
-                    )
-                )
-                return 0
+            print("OK kamera virtual siap; webcam fisik belum dibuka.")
+            return 0
         time.sleep(0.15)
     if proc.poll() is None:
         proc.terminate()
@@ -1029,7 +1348,7 @@ def cmd_mode(policy: str) -> int:
     st = active_state()
     if st:
         camera_controls.send_hd_request(policy)
-        print(f"OK profil {policy} diminta (aktif)")
+        print(f"OK profil {policy} diminta ({'aktif' if st.get('camera_active') else 'tersimpan untuk aktivasi'})")
     else:
         print(f"OK profil {policy} disimpan")
     return 0
@@ -1053,9 +1372,9 @@ def cmd_stop() -> int:
         print("HD tidak aktif.")
         return 0
     try:
-        os.kill(pid, signal.SIGTERM)
+        send_action("shutdown")
     except OSError as exc:
-        print(f"Gagal menghentikan HD: {exc}")
+        print(f"Gagal menutup kamera virtual: {exc}")
         return 1
     deadline = time.time() + 10.0
     while time.time() < deadline:
@@ -1064,10 +1383,37 @@ def cmd_stop() -> int:
                 STATE_FILE.unlink(missing_ok=True)
             except OSError:
                 pass
-            print("OK berhenti")
+            print("OK kamera virtual berhenti")
             return 0
         time.sleep(0.15)
     print("HD belum berhenti. Coba lagi atau periksa hd.log.")
+    return 1
+
+
+def cmd_camera_action(action: str) -> int:
+    st = active_state()
+    if not st:
+        print("Kamera virtual belum siap. Jalankan start dulu.")
+        return 1
+    try:
+        request_id = send_action(action)
+    except OSError as exc:
+        print(f"Gagal mengirim perintah kamera: {exc}")
+        return 1
+    expected = action == "activate"
+    deadline = time.time() + (18 if expected else 8)
+    while time.time() < deadline:
+        current = active_state()
+        if not current:
+            break
+        if current.get("action_id") == request_id and bool(current.get("camera_active")) == expected:
+            print("OK kamera aktif" if expected else "OK slate idle; virtual camera tetap tersambung")
+            return 0
+        if current.get("action_id") == request_id and expected and current.get("error"):
+            print(f"Aktivasi gagal: {current['error']}")
+            return 1
+        time.sleep(0.1)
+    print("Perintah kamera timeout; periksa hd.log.")
     return 1
 
 
@@ -1077,7 +1423,11 @@ def cmd_status(as_json: bool = False) -> int:
         print(json.dumps(st or {"status": "inactive"}))
         return 0
     if not st:
-        print("HD tidak aktif.")
+        print("Kamera virtual tidak berjalan.")
+        return 0
+    if not st.get("camera_active"):
+        print("Siaga | virtual camera tersambung | webcam fisik tertutup")
+        print(f"pid {st.get('pid')} | sink {st.get('sink')}")
         return 0
     print(
         "Aktif | profil {} | {} | target {} fps | {:.1f} fps terukur (dibulatkan {}) | luma {}".format(
@@ -1123,12 +1473,12 @@ def cmd_check() -> int:
 
 
 def cmd_run(policy: str, sink: Optional[str], duration: Optional[float]) -> int:
-    camera = camera_controls.find_camera()
     if sink:
         sink_spec = sink
     else:
         devnode = find_loopback()
         sink_spec = _sink_default(devnode)
+    camera = None if sink_spec.startswith("v4l2:") and duration is None else camera_controls.find_camera()
     session = HDSession(camera, sink_spec, policy, duration, LUMA_SCALE)
 
     def _handle_signal(signum, frame):
@@ -1157,6 +1507,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                          help="auto (default tersimpan) | 25/15 utama | 24/16 khusus uji")
     p_start.add_argument("--sink", help=argparse.SUPPRESS)  # testing only
 
+    sub.add_parser("activate", help="buka webcam fisik dan kirim stream ke kamera virtual")
+    sub.add_parser("deactivate", help="tutup webcam fisik; kamera virtual tetap menampilkan slate")
+
     p_run = sub.add_parser("run", help="jalankan kamera virtual di foreground")
     p_run.add_argument("--mode", choices=camera_controls.HD_POLICIES, default="auto")
     p_run.add_argument("--sink", help="test sink: file:/path.mkv atau null (default: loopback)")
@@ -1171,6 +1524,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "start":
         return cmd_start(args.mode, args.sink)
+    if args.command == "activate":
+        return cmd_camera_action("activate")
+    if args.command == "deactivate":
+        return cmd_camera_action("deactivate")
     if args.command == "run":
         return cmd_run(args.mode, args.sink, args.duration)
     if args.command == "mode":

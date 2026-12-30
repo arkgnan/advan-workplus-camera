@@ -33,11 +33,15 @@ class TraySettingsTests(unittest.TestCase):
 
     def setUp(self):
         tray_module.AUTOSTART_FILE.unlink(missing_ok=True)
+        self.auto_start_patch = patch.object(tray_module.Tray, "start_hd")
+        self.auto_start_patch.start()
         self.tray = tray_module.Tray(self.app)
 
     def tearDown(self):
+        self.tray.start_timer.stop()
         self.tray.poll_timer.stop()
         self.tray.tray.hide()
+        self.auto_start_patch.stop()
 
     def test_autostart_checkbox_defaults_off_and_persists(self):
         self.assertFalse(self.tray.autostart_action.isChecked())
@@ -86,13 +90,14 @@ class TraySettingsTests(unittest.TestCase):
             )
             self.assertGreater(light_pixels, 100)
 
-    def test_login_tray_does_not_start_virtual_camera(self):
-        with patch.object(QTimer, "singleShot") as single_shot, \
-             patch.object(tray_module, "hd_active_state", return_value=None):
+    def test_login_tray_starts_idle_virtual_camera_without_activation(self):
+        with patch.object(tray_module, "hd_active_state", return_value=None):
             tray = tray_module.Tray(self.app)
         try:
-            single_shot.assert_not_called()
+            self.assertTrue(tray.start_timer.isActive())
+            self.assertFalse(tray.hd_active)
         finally:
+            tray.start_timer.stop()
             tray.poll_timer.stop()
             tray.tray.hide()
 
@@ -110,7 +115,7 @@ class TraySettingsTests(unittest.TestCase):
         self.tray.menu.popup(QPoint(0, 0))
         self.app.processEvents()
         self.assertTrue(self.tray.toggle_action.isVisible())
-        self.assertEqual(self.tray.toggle_action.text(), "Hentikan kamera virtual")
+        self.assertEqual(self.tray.toggle_action.text(), "Nonaktifkan webcam")
         self.tray.menu.close()
         self.assertEqual(self.tray.off_action.text(), "Tanpa tweak")
         self.assertIs(self.tray.mode_menu.actions()[0], self.tray.off_action)
@@ -121,19 +126,22 @@ class TraySettingsTests(unittest.TestCase):
         self.tray.update_ui()
         self.assertEqual(self.tray.header.text(), "Advan WorkPlus Camera — Berhenti")
 
-    def test_active_toggle_stops_virtual_camera(self):
+    def test_active_toggle_deactivates_webcam_without_stopping_session(self):
         self.tray.hd_active = True
         self.tray.hd_state = {"mode": "auto"}
-        with patch.object(self.tray, "stop_hd") as stop:
+        with patch.object(self.tray, "_start_worker") as worker:
             self.tray.toggle_hd()
-        stop.assert_called_once_with()
+        self.assertEqual(worker.call_args.args[0][-1], "deactivate")
+        self.assertEqual(worker.call_args.args[2], "hd_deactivate")
 
     def test_inactive_toggle_starts_virtual_camera(self):
         self.tray.hd_active = False
+        self.tray.session_ready = True
         with patch.object(tray_module, "hd_active_state", return_value=None), \
-             patch.object(self.tray, "start_hd") as start:
+             patch.object(self.tray, "_start_worker") as worker:
             self.tray.toggle_hd()
-        start.assert_called_once_with(self.tray.last_active_policy)
+        self.assertEqual(worker.call_args.args[0][-1], "activate")
+        self.assertEqual(worker.call_args.args[2], "hd_activate")
 
     def test_profile_actions_are_exclusive_and_selected_auto_cannot_uncheck(self):
         self.assertTrue(self.tray.profile_group.isExclusive())

@@ -206,6 +206,7 @@ class Tray:
         self.busy = False
         self.last_error = ""
         self.hd_active = False
+        self.session_ready = False
         self.hd_starting = False
         self.hd_state: dict | None = None
         self.policy = camera_controls.load_hd_policy()
@@ -282,12 +283,16 @@ class Tray:
         self.poll_timer = QTimer()
         self.poll_timer.setInterval(1000)
         self.poll_timer.timeout.connect(self.refresh_hd_state)
+        self.start_timer = QTimer()
+        self.start_timer.setSingleShot(True)
+        self.start_timer.timeout.connect(lambda: self.start_hd(self.last_active_policy))
 
         self.refresh_hd_state()
         self.tray.show()
         self.poll_timer.start()
-
-        # Login autostart launches tray only; camera activation stays explicit.
+        # Start persistent virtual-device slate; physical camera remains opt-in.
+        if not self.session_ready:
+            self.start_timer.start(0)
 
     # -- worker management --------------------------------------------------
     def _start_worker(self, args: list[str], request: str, kind: str,
@@ -310,13 +315,17 @@ class Tray:
     def toggle_hd(self) -> None:
         if self.busy or self.hd_starting:
             return
-        if self.hd_active or hd_active_state() is not None:
+        if self.hd_active:
             current = str((self.hd_state or {}).get("mode") or self.policy)
             if current in camera_controls.HD_POLICIES and current != "off":
                 self.last_active_policy = current
-            self.stop_hd()
+            self._start_worker(self._hd_args("deactivate"), "", "hd_deactivate", False, timeout=10.0)
+        elif self.session_ready or hd_active_state() is not None:
+            self.hd_starting = True
+            self._start_worker(self._hd_args("activate"), self.last_active_policy, "hd_activate", False, timeout=25.0)
         else:
             self.start_hd(self.last_active_policy)
+        self.update_ui()
 
     def start_hd(self, policy: str | None = None) -> None:
         if self.busy:
@@ -345,7 +354,7 @@ class Tray:
         self.hd_starting = False
         self._start_worker(
             self._hd_args("stop"),
-            "", "hd_stop", False, timeout=15.0,
+            "", "hd_shutdown", False, timeout=15.0,
         )
         self.update_ui()
 
@@ -407,6 +416,7 @@ class Tray:
 
     def quit(self) -> None:
         self.poll_timer.stop()
+        self.start_timer.stop()
         if self.preview is not None:
             self.preview.close()
         if hd_active_state():
@@ -423,7 +433,8 @@ class Tray:
     def refresh_hd_state(self) -> None:
         st = hd_active_state()
         self.hd_state = st
-        self.hd_active = st is not None
+        self.session_ready = st is not None
+        self.hd_active = bool(st and st.get("camera_active"))
         self.tray.setIcon(make_icon(self.hd_active))
         if self.hd_starting and st is not None:
             self.hd_starting = False
@@ -444,12 +455,17 @@ class Tray:
                 f"Advan WorkPlus Camera — {text}" if policy == "off"
                 else f"Advan WorkPlus Camera — {text} ({target} fps)"
             )
-            self.toggle_action.setText("Hentikan kamera virtual")
+            self.toggle_action.setText("Nonaktifkan webcam")
             self.toggle_action.setVisible(True)
         elif self.hd_starting:
             self.header.setText("Advan WorkPlus Camera — menyalakan…")
             self.tray.setToolTip("Advan WorkPlus Camera — menyalakan kamera virtual…")
             self.toggle_action.setText("Mengaktifkan kamera virtual…")
+            self.toggle_action.setVisible(True)
+        elif self.session_ready:
+            self.header.setText("Advan WorkPlus Camera — Siaga · webcam tertutup")
+            self.tray.setToolTip("Advan WorkPlus Camera — slate idle; virtual camera tetap tersedia")
+            self.toggle_action.setText("Aktifkan webcam")
             self.toggle_action.setVisible(True)
         else:
             self.header.setText("Advan WorkPlus Camera — Berhenti")
@@ -493,13 +509,22 @@ class Tray:
                 self.last_error = ""
                 self.notify(
                     "Advan WorkPlus Camera",
-                    "Kamera virtual aktif. Pilih 'Advan WorkPlus Camera' di aplikasi video call.",
+                    "Kamera virtual siaga. Webcam fisik tetap tertutup sampai diaktifkan.",
                 )
             else:
                 message = output[-800:] or "Gagal menyalakan kamera virtual."
                 if "loopback" in output.lower() or "belum tersedia" in output.lower():
                     QMessageBox.warning(None, "Advan WorkPlus Camera", output)
                 elif message != self.last_error:
+                    self.notify("Advan WorkPlus Camera", message)
+                self.last_error = message
+            self.update_ui()
+        elif kind in {"hd_activate", "hd_deactivate"}:
+            self.hd_starting = False
+            self.refresh_hd_state()
+            if rc != 0:
+                message = output[-800:] or "Perintah kamera gagal."
+                if message != self.last_error:
                     self.notify("Advan WorkPlus Camera", message)
                 self.last_error = message
             self.update_ui()
@@ -516,10 +541,10 @@ class Tray:
                     self.notify("Advan WorkPlus Camera", message)
                 self.last_error = message
             self.update_ui()
-        elif kind == "hd_stop":
+        elif kind in {"hd_stop", "hd_shutdown"}:
             self.refresh_hd_state()
             if rc == 0:
-                self.notify("Advan WorkPlus Camera", "Kamera virtual nonaktif. Kamera asli dipulihkan.")
+                self.notify("Advan WorkPlus Camera", "Kamera virtual dihentikan.")
             else:
                 self.notify("Advan WorkPlus Camera", output[-800:] or "Gagal menonaktifkan kamera virtual.")
             self.update_ui()
