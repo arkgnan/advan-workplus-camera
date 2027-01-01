@@ -51,13 +51,14 @@ struct awc_state {
     int16_t weight_row[2][AWC_W];        /* horizontally expanded weights */
     float noise[BINS];
     float visible;
+    float alpha;
     float face;
     uint8_t tone[TONE_SIZE];
     uint8_t ref[256];
     int16_t skin[256];                   /* Q8 red-correction weight by output luma */
     float rows[STAT_H];
     float lift, built_lift;
-    int have_history, have_rows, look_dirty;
+    int have_history, have_rows, look_dirty, settle;
     awc_look look;
 };
 
@@ -113,6 +114,7 @@ void awc_set_look(awc_state *s, awc_look look)
                 * clampf((0.667f - l) * 4.0f + 0.5f, 0.0f, 1.0f);
         s->skin[i] = (int16_t)(w * 256.0f + 0.5f);
     }
+    s->settle = 20; /* frames in which the exposure change can arrive */
 }
 
 static void build_tone(awc_state *s)
@@ -130,6 +132,41 @@ static void build_tone(awc_state *s)
 /* ---- motion and noise -------------------------------------------------- */
 
 static float ramp(float v, float lo, float hi) { return clampf((v - lo) / (hi - lo), 0.0f, 1.0f); }
+
+/* Move the look's constants with the measured noise. */
+static look_params adapt(awc_state *s)
+{
+    look_params q = LOOKS[s->look];
+    if (s->look == AWC_OFF) {
+        s->alpha = 1.0f;
+        return q;
+    }
+    float n = ramp(s->visible, 1.5f, 6.0f);
+    s->alpha = clampf(q.alpha_min * (1.5f - n), 0.08f, 0.40f);
+    q.sharpen = (int)(q.sharpen * (1.2f - 0.8f * n));
+    q.core = (int)lrintf(q.core * (0.7f + 1.3f * n));
+    return q;
+}
+
+/* After an exposure change, scale history to the new brightness so the
+ * temporal filter keeps working instead of starting again. */
+static void match_history(awc_state *s, const awc_image *in)
+{
+    int64_t cur = 0, old = 0;
+    for (int y = 4; y < AWC_H; y += 8)
+        for (int x = 4; x < AWC_W; x += 8) {
+            cur += in->y[(size_t)y * in->y_stride + x];
+            old += s->hist_y[y][x];
+        }
+    float ratio = old ? (float)(cur << FRAC) / old : 1.0f;
+    if (fabsf(ratio - 1.0f) < 0.04f) return;
+    int32_t r = (int32_t)(clampf(ratio, 0.5f, 2.0f) * 4096.0f);
+    for (int y = 0; y < AWC_H; y++)
+        for (int x = 0; x < AWC_W; x++) {
+            int32_t v = (s->hist_y[y][x] * r) >> 12;
+            s->hist_y[y][x] = (int16_t)(v > (255 << FRAC) ? 255 << FRAC : v);
+        }
+}
 
 static int is_skin(int y, int u, int v)
 {
@@ -184,7 +221,7 @@ static void measure_blocks(awc_state *s, const awc_image *in)
         s->noise[b] += (n - s->noise[b]) * 0.1f;
     }
 
-    float lo = LOOKS[s->look].alpha_min;
+    float lo = s->alpha;
     for (int by = 0; by < BH; by++)
         for (int bx = 0; bx < BW; bx++) {
             float n = s->noise[bin[by][bx]], near_mad = 0, near_shift = 0;
@@ -372,7 +409,7 @@ static float visible_noise(const awc_state *s, float mean, float black)
 
 void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *stats)
 {
-    const look_params *p = &LOOKS[s->look];
+    const look_params q = adapt(s), *p = &q;
     int vs = in->chroma_vshift, ch = AWC_H >> vs;
 #define YROW(r) (in->y + (size_t)clampi((r), AWC_H) * in->y_stride)
 #define CROW(pl, r) (in->pl + (size_t)clampi((r), ch) * in->c_stride)
@@ -385,6 +422,7 @@ void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *st
         }
         s->have_history = 1;
     } else {
+        if (s->settle > 0) match_history(s, in);
         measure_blocks(s, in);
         float noise = 0;
         for (int b = 0; b < BINS; b++) noise = maxf(noise, s->noise[b]);
@@ -413,8 +451,10 @@ void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *st
 
     float mean = measure_stats(s, stats);
     float want = awc_lift_for((mean - p->black) / (1.0f - p->black), p->target, p->max_lift);
-    /* Slow change prevents visible brightness pumping. */
-    s->lift = s->lift < 0.0f ? want : s->lift + (want - s->lift) * 0.05f;
+    /* Follow exposure promptly during transitions; avoid pumping afterward. */
+    float rate = s->settle > 0 ? 0.35f : 0.05f;
+    s->lift = s->lift < 0.0f ? want : s->lift + (want - s->lift) * rate;
+    if (s->settle > 0) s->settle--;
     s->visible += (visible_noise(s, mean, p->black) - s->visible) * 0.1f;
     stats->visible = s->visible;
     if (s->look_dirty || fabsf(s->lift - s->built_lift) > 0.004f) build_tone(s);

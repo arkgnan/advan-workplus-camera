@@ -38,6 +38,13 @@ static double luma_std(void)
     return sqrt(q / n - s / n * s / n);
 }
 
+static double luma_mean(void)
+{
+    double sum = 0;
+    for (size_t i = 0; i < sizeof out; i += 2) sum += out[i];
+    return sum / (sizeof out / 2);
+}
+
 static void test_tone(void)
 {
     CHECK(awc_tone(0, 1.5f) == 0, "black stays black");
@@ -144,6 +151,50 @@ static void test_visible_noise_tracks_noise(void)
     float low = visible_after_noise(1);
     float high = visible_after_noise(6);
     CHECK(high > low, "visible low %.2f high %.2f", low, high);
+}
+
+static void test_adaptive_noise(void)
+{
+    double first[2], last[2];
+    awc_image im = image();
+    for (int i = 0; i < 2; i++) {
+        awc_state *s = awc_create();
+        awc_stats st;
+        awc_set_look(s, AWC_DIM);
+        for (int f = 0; f < 40; f++) {
+            fill(60, i ? 8 : 1);
+            awc_process(s, &im, out, &st);
+            if (f == 0) first[i] = luma_std();
+        }
+        last[i] = luma_std();
+        awc_destroy(s);
+    }
+    CHECK(last[1] < first[1] * 0.4, "high noise first %.2f last %.2f", first[1], last[1]);
+    CHECK(last[0] < first[0], "low noise first %.2f last %.2f", first[0], last[0]);
+}
+
+static void test_exposure_transition(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    double before_std = 0, before_mean = 0, third_std = 0, after_mean = 0;
+    for (int f = 0; f < 40; f++) {
+        fill(70, 5); /* nonzero reference noise for transition comparison */
+        awc_process(s, &im, out, &st);
+        if (f == 14) before_mean = luma_mean();
+        if (f == 39) before_std = luma_std();
+    }
+    awc_set_look(s, AWC_DIM);
+    for (int f = 0; f < 20; f++) {
+        fill(90, 5);
+        awc_process(s, &im, out, &st);
+        if (f == 2) third_std = luma_std();
+        if (f == 19) after_mean = luma_mean();
+    }
+    CHECK(third_std < before_std * 1.5, "before %.2f third %.2f", before_std, third_std);
+    CHECK(fabs(after_mean - before_mean) > 10, "frame 15 %.2f frame 60 %.2f", before_mean, after_mean);
+    awc_destroy(s);
 }
 
 static float lift_for_skin_box(int skin_box)
@@ -271,6 +322,8 @@ int main(void)
     test_motion_has_no_trail();
     test_stats_match_controller_scale();
     test_visible_noise_tracks_noise();
+    test_adaptive_noise();
+    test_exposure_transition();
     test_skin_metering_80_frames();
     test_red_correction_band();
     test_extremes_stay_in_range();
