@@ -28,7 +28,8 @@
 Run focused tests for changed behavior, then:
 
 ```bash
-python3 -m py_compile advan-workplus-camera advan_workplus_backend.py advan_workplus_tray.py camera_controls.py
+python3 -m py_compile advan-workplus-camera advan_workplus_backend.py advan_workplus_tray.py camera_controls.py native_engine.py
+make -C native clean all ./fake_v4l2.so test
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 bash -n install.sh uninstall.sh setup-loopback.sh
 git diff --check

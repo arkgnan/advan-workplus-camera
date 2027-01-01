@@ -63,6 +63,7 @@ sleep 0.3
 mkdir -p "$INSTALL_DIR/loopback" "$BIN_DIR"
 install -m 644 "$SOURCE_DIR/camera_controls.py" "$INSTALL_DIR/camera_controls.py"
 install -m 755 "$SOURCE_DIR/advan-workplus-camera" "$INSTALL_DIR/advan-workplus-camera"
+install -m 644 "$SOURCE_DIR/native_engine.py" "$INSTALL_DIR/native_engine.py"
 install -m 644 "$SOURCE_DIR/advan_workplus_backend.py" "$INSTALL_DIR/advan_workplus_backend.py"
 install -m 644 "$SOURCE_DIR/advan_workplus_tray.py" "$INSTALL_DIR/advan_workplus_tray.py"
 install -m 755 "$SOURCE_DIR/setup-loopback.sh" "$INSTALL_DIR/setup-loopback.sh"
@@ -71,6 +72,30 @@ install -m 644 "$SOURCE_DIR/README.md" "$INSTALL_DIR/README.md"
 install -m 644 "$SOURCE_DIR/loopback/advan-workplus-camera.conf" "$INSTALL_DIR/loopback/advan-workplus-camera.conf"
 install -m 644 "$SOURCE_DIR/loopback/advan-workplus-camera.modules" "$INSTALL_DIR/loopback/advan-workplus-camera.modules"
 install -m 644 "$SOURCE_DIR/loopback/99-advan-workplus-camera.rules" "$INSTALL_DIR/loopback/99-advan-workplus-camera.rules"
+
+# Build the native engine for this CPU. Any failure keeps the FFmpeg path.
+build_engine() {
+  local out
+  rm -f "$INSTALL_DIR/awc-engine"
+  if ! command -v cc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 \
+      || ! pkg-config --exists libturbojpeg 2>/dev/null; then
+    echo "Catatan: compiler atau libjpeg-turbo tidak ada; memakai FFmpeg (lebih berat)." >&2
+    echo "  Arch/CachyOS : sudo pacman -S --needed base-devel libjpeg-turbo" >&2
+    echo "  Debian/Ubuntu: sudo apt install build-essential pkg-config libturbojpeg0-dev" >&2
+    echo "  Fedora       : sudo dnf install gcc make pkgconf turbojpeg-devel" >&2
+    return 0
+  fi
+  out="$(mktemp -d)"
+  if make -C "$SOURCE_DIR/native" OUT="$out" all test >"$out/build.log" 2>&1; then
+    install -m 755 "$out/awc-engine" "$INSTALL_DIR/awc-engine"
+    echo "Engine native terpasang: $("$INSTALL_DIR/awc-engine" info)"
+  else
+    echo "Build engine native gagal; memakai FFmpeg. Log:" >&2
+    tail -n 20 "$out/build.log" >&2
+  fi
+  rm -rf "$out"
+}
+build_engine
 
 ln -sfn "$INSTALL_DIR/advan-workplus-camera" "$BIN_DIR/advan-workplus-camera"
 rm -f "$BIN_DIR/kamera-jernih" "$BIN_DIR/kamera-jernih-hd"

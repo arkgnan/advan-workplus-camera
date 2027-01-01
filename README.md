@@ -18,8 +18,11 @@ from that repository is included here.
 
 ## What it does
 
-- Captures the physical camera with FFmpeg and sends processed frames to a
-  `v4l2loopback` virtual camera.
+- Captures the physical camera with a small C engine (AVX2 when available) and
+  sends processed frames to a `v4l2loopback` virtual camera. Without a compiler
+  the app falls back to a heavier FFmpeg pipeline.
+- Reduces noise by combining still areas over several frames, so brightness
+  rises without a longer exposure.
 - Offers automatic light detection, Good light, Low light, and factory-control
   passthrough profiles.
 - Shows a live preview and measured FPS in the tray.
@@ -34,6 +37,8 @@ change the result.
 
 Required: Python 3, FFmpeg with V4L2 support, `v4l2-ctl` (`v4l-utils`), and the
 `v4l2loopback` kernel module. PySide6 is required for the tray and preview.
+Recommended: a C compiler, `make`, `pkg-config`, and libjpeg-turbo headers, used
+once by `install.sh` to build the light engine for your CPU.
 Use distro packages where available so Qt and kernel-module integration match
 the running system.
 
@@ -94,8 +99,9 @@ Select **Advan WorkPlus Camera** in the video-call app. `start --help` and
 
 ## Development
 
-The application is Python; **there is no compile step**. FFmpeg performs the
-video filtering at runtime. Tests use Python's `unittest` and require PySide6
+The tray and mode control are Python. The image pipeline is C in `native/`;
+build it with `make -C native all ./fake_v4l2.so`. Set
+`ADVPW_CAMERA_ENGINE=ffmpeg` to force the FFmpeg pipeline. Tests use Python's `unittest` and require PySide6
 for tray tests.
 
 ```bash
@@ -103,7 +109,7 @@ git clone https://github.com/arkgnan/advan-workplus-camera.git
 cd advan-workplus-camera
 python3 -m venv --system-site-packages .venv
 . .venv/bin/activate
-python -m py_compile advan-workplus-camera advan_workplus_backend.py advan_workplus_tray.py camera_controls.py
+python -m py_compile advan-workplus-camera advan_workplus_backend.py advan_workplus_tray.py camera_controls.py native_engine.py
 python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 

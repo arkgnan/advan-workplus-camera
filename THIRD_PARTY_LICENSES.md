@@ -9,6 +9,7 @@ notices before redistributing a packaged build.
 | Component | Use | License notice |
 |---|---|---|
 | FFmpeg | Camera capture and video filters | Build-dependent; consult `ffmpeg -L` and the distributor's package notice. |
+| libjpeg-turbo | MJPEG decoding in the native engine (linked dynamically) | IJG, BSD-3-Clause, and zlib; consult the installed package's license files. |
 | PySide6 / Qt | Optional tray and preview UI | Qt for Python licensing and notices: <https://www.qt.io/licensing/> |
 | v4l-utils | `v4l2-ctl` camera access | Consult the installed package's copyright/license files. |
 | v4l2loopback | Virtual-camera kernel module | Consult the module source/package license and distributor notices. |
