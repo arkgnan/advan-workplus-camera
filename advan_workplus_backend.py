@@ -51,6 +51,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import camera_controls  # noqa: E402  (same directory)
+import native_engine  # noqa: E402
 
 LOOPBACK_LABEL = "Advan WorkPlus Camera"
 DEFAULT_LOOPBACK_NR = os.environ.get("ADVPW_CAMERA_VIDEO_NR", "10")
@@ -58,6 +59,7 @@ CACHE_DIR = camera_controls.CACHE_DIR
 STATE_FILE = CACHE_DIR / "hd-state.json"
 ACTION_FILE = CACHE_DIR / "hd-action.json"
 LOCK_FILE = CACHE_DIR / "hd.lock"
+SLATE_FILE = CACHE_DIR / "slate.yuyv"
 LOG_FILE = CACHE_DIR / "hd.log"
 LOG_FILE_OLD = CACHE_DIR / "hd.log.old"
 
@@ -66,6 +68,7 @@ STAT_W, STAT_H = 64, 36
 STAT_SIZE = STAT_W * STAT_H
 FRAME_W, FRAME_H = 1280, 720
 FRAME_SIZE = FRAME_W * FRAME_H * 2
+IDLE_FPS = 5  # still picture; more frames only waste CPU
 
 def idle_slate(width: int = FRAME_W, height: int = FRAME_H) -> bytes:
     """Black YUYV frame with simple crossed-camera glyph; no branding text."""
@@ -668,6 +671,7 @@ class HDSession:
         self.relay_stop = threading.Event()
         self.active = False
         self.last_action_id = None
+        self.engine: Optional[native_engine.NativeEngine] = None
 
     # -- lock ---------------------------------------------------------------
     def acquire_lock(self) -> None:
@@ -692,6 +696,8 @@ class HDSession:
             raise HDError("Kontrol kamera gagal diverifikasi: " + "; ".join(mismatches))
         self.controller.current = mode
         self.mode_since = time.monotonic()
+        if self.engine and self.active:
+            self.engine.set_mode(mode)
         self.log(f"mode -> {mode} ({MODE_LABELS[mode]}, exposure={profile.exposure_time})")
 
     def restart_ffmpeg(self) -> None:
@@ -709,7 +715,7 @@ class HDSession:
             prev = self.controller.current
         try:
             self.apply_mode(target)
-            if filter_for_mode(target) != filter_for_mode(prev):
+            if self.engine is None and filter_for_mode(target) != filter_for_mode(prev):
                 self.restart_ffmpeg()
             return True
         except (camera_controls.CameraError, camera_controls.BusyError, HDError) as exc:
@@ -777,12 +783,19 @@ class HDSession:
                 "device": self.camera,
                 "updated": time.time(),
                 "auto": self.policy == "auto",
+                "engine": "native" if self.engine else "ffmpeg",
+                "noise": self.engine.noise if self.engine and self.active else None,
             }
+            if self.last_error:
+                data["error"] = self.last_error
             _atomic_write_json(STATE_FILE, data)
         self.last_state_write = now
 
     # -- process management -------------------------------------------------
     def start_ffmpeg(self) -> None:
+        if self.engine:
+            self.engine.open(self.camera, self.controller.current)
+            return
         cmd = (build_capture_cmd(self.camera, self.controller.current)
                if self.sink.startswith("v4l2:") else
                build_ffmpeg_cmd(self.camera, self.sink, self.controller.current))
@@ -796,6 +809,10 @@ class HDSession:
             self.reader.start()
 
     def stop_ffmpeg(self) -> str:
+        if self.engine:
+            if self.engine.proc.poll() is None:
+                self.engine.close()
+            return ""
         if not self.proc:
             return ""
         proc = self.proc
@@ -881,7 +898,7 @@ class HDSession:
                 self.last_error = f"Loopback writer berhenti: {exc}"
                 self.stop_event.set()
                 return
-            next_idle += 1 / 30
+            next_idle += 1 / IDLE_FPS
             self.relay_stop.wait(max(0, next_idle - time.monotonic()))
 
     def _activate(self) -> None:
@@ -921,6 +938,21 @@ class HDSession:
         self.prev_luma_rows = None
         self.log("kamera fisik berhenti; slate idle dikirim")
 
+    def start_engine(self, device: str) -> bool:
+        """Start the native engine; False means the FFmpeg path must be used."""
+        binary = native_engine.find_engine()
+        if binary is None:
+            self.log("engine native tidak tersedia; memakai FFmpeg")
+            return False
+        try:
+            SLATE_FILE.write_bytes(idle_slate())
+            self.engine = native_engine.NativeEngine(binary, device, SLATE_FILE, self.q)
+        except (OSError, native_engine.EngineError) as exc:
+            self.log(f"{exc}; memakai FFmpeg")
+            return False
+        self.log("engine native aktif")
+        return True
+
     def run_persistent(self) -> int:
         """Keep loopback advertised; access physical camera only after activate."""
         self.acquire_lock()
@@ -928,15 +960,19 @@ class HDSession:
         ACTION_FILE.unlink(missing_ok=True)
         STATE_FILE.unlink(missing_ok=True)
         device = self.sink.split(":", 1)[1]
-        self.writer = subprocess.Popen(
-            build_loopback_writer_cmd(device), stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=FRAME_SIZE,
-        )
-        time.sleep(0.5)
-        if self.writer.poll() is not None:
-            raise HDError(f"Loopback writer berhenti (kode {self.writer.returncode}).")
-        relay = threading.Thread(target=self.relay_frames, daemon=True, name="camera-relay")
-        relay.start()
+        relay = None
+        if self.start_engine(device):
+            self.writer = self.engine.proc
+        else:
+            self.writer = subprocess.Popen(
+                build_loopback_writer_cmd(device), stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=FRAME_SIZE,
+            )
+            time.sleep(0.5)
+            if self.writer.poll() is not None:
+                raise HDError(f"Loopback writer berhenti (kode {self.writer.returncode}).")
+            relay = threading.Thread(target=self.relay_frames, daemon=True, name="camera-relay")
+            relay.start()
         self.started_at = time.monotonic()
         self.controller.current = "off"
         self.active = False
@@ -955,9 +991,11 @@ class HDSession:
                     action_id = action.get("id")
                     self.last_action_id = action_id
                     if action.get("action") == "activate":
+                        self.last_error = None
                         try:
                             self._activate()
-                        except (camera_controls.CameraError, camera_controls.BusyError, HDError, OSError) as exc:
+                        except (camera_controls.CameraError, camera_controls.BusyError, HDError,
+                                native_engine.EngineError, OSError) as exc:
                             self.last_error = str(exc)
                             self.log(f"Aktivasi gagal: {exc}")
                     elif action.get("action") == "deactivate":
@@ -1035,21 +1073,18 @@ class HDSession:
                         self.samples.clear()
                         self.band_samples.clear()
                         self.controller.reset_window(time.monotonic())
-                    if self.proc and self.proc.poll() is not None:
-                        self.last_error = "Capture FFmpeg berhenti."
+                    engine_error = self.engine.take_error() if self.engine else None
+                    if engine_error or (self.proc and self.proc.poll() is not None):
+                        self.last_error = engine_error or "Capture FFmpeg berhenti."
+                        self.log(f"Kamera berhenti: {self.last_error}")
                         self._deactivate()
                         last_fps = 0.0
                         last_luma = last_banding = None
                 if now - self.last_state_write >= 0.4:
                     self.write_state(now, last_fps, last_luma, last_banding)
-                    state = read_state() or {}
-                    state["camera_active"] = self.active
-                    if self.last_error:
-                        state["error"] = self.last_error
-                    _atomic_write_json(STATE_FILE, state)
                 if self.writer.poll() is not None:
                     raise HDError(f"Loopback writer berhenti (kode {self.writer.returncode}).")
-                time.sleep(0.03)
+                self.stop_event.wait(0.1)
             return 0
         except Exception as exc:
             self.last_error = str(exc)
@@ -1058,6 +1093,8 @@ class HDSession:
         finally:
             self._deactivate()
             self.relay_stop.set()
+            if self.engine:
+                self.engine.stop()
             if self.writer.poll() is None:
                 self.writer.terminate()
                 try:
@@ -1069,7 +1106,8 @@ class HDSession:
                 self.writer.stdin.close()
             except (AttributeError, OSError):
                 pass
-            relay.join(timeout=2)
+            if relay:
+                relay.join(timeout=2)
             STATE_FILE.unlink(missing_ok=True)
             ACTION_FILE.unlink(missing_ok=True)
             if self.lock_fd:

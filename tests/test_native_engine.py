@@ -5,6 +5,7 @@ import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -113,6 +114,46 @@ class EngineTests(unittest.TestCase):
     def test_bad_loopback_raises(self):
         with self.assertRaises(native_engine.EngineError):
             native_engine.NativeEngine(ENGINE, str(self.dir / "none"), self.slate, queue.Queue())
+
+    def test_session_activate_deactivate_shutdown(self):
+        """Whole daemon loop, with only the camera controls replaced."""
+        cache = self.dir / "cache"
+        controls = backend.camera_controls
+        patches = [
+            patch.object(backend, name, cache / Path(getattr(backend, name)).name)
+            for name in ("STATE_FILE", "ACTION_FILE", "LOCK_FILE", "SLATE_FILE")
+        ] + [
+            patch.object(backend, "CACHE_DIR", cache),
+            patch.object(controls, "HD_REQUEST_FILE", cache / "request"),
+            patch.object(controls, "find_camera", return_value="/dev/fakecam"),
+            patch.object(controls, "apply_profile", return_value=[]),
+            patch.dict(os.environ, self.env),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        session = backend.HDSession(None, f"v4l2:{self.sink}", "25", None, 1.0)
+        result = []
+        thread = threading.Thread(target=lambda: result.append(session.run()))
+        thread.start()
+
+        def state(key):
+            return (backend.read_state() or {}).get(key)
+
+        try:
+            self.assertTrue(wait_for(lambda: state("engine") == "native"))
+            self.assertFalse(state("camera_active"))
+            backend.send_action("activate")
+            self.assertTrue(wait_for(lambda: (state("measured_fps") or 0) > 23))
+            self.assertTrue(state("camera_active"))
+            self.assertEqual(state("profile"), "hd25")
+            backend.send_action("deactivate")
+            self.assertTrue(wait_for(lambda: state("camera_active") is False))
+        finally:
+            backend.send_action("shutdown")
+            thread.join(timeout=10)
+        self.assertEqual(result, [0])
+        self.assertIsNotNone(session.engine.proc.poll())
 
 
 if __name__ == "__main__":
