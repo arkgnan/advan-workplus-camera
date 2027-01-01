@@ -21,6 +21,10 @@
 #define STAT_W 64
 #define STAT_H 36
 #define FACE_MAX 0.5f
+#define LOCAL_STRENGTH 0.6f
+#define LOCAL_UP 0.35f    /* most extra brightening */
+#define LOCAL_DOWN 0.30f  /* most darkening of bright areas */
+#define LOCAL_RADIUS 6    /* blocks; two passes reach about 100 pixels */
 
 typedef struct {
     float alpha_min;      /* weight of the new frame in still areas */
@@ -49,6 +53,7 @@ struct awc_state {
     uint8_t luma[AWC_H][AWC_W];          /* toned luma before sharpening */
     int16_t weight[BH][BW];              /* Q15 temporal weight per block */
     int16_t weight_row[2][AWC_W];        /* horizontally expanded weights */
+    float local[BH][BW];
     float noise[BINS];
     float visible;
     float alpha;
@@ -58,7 +63,7 @@ struct awc_state {
     int16_t skin[256];                   /* Q8 red-correction weight by output luma */
     float rows[STAT_H];
     float lift, built_lift;
-    int have_history, have_rows, look_dirty, settle;
+    int have_history, have_rows, have_local, look_dirty, settle;
     awc_look look;
 };
 
@@ -90,7 +95,7 @@ void awc_destroy(awc_state *s) { free(s); }
 
 void awc_reset(awc_state *s)
 {
-    s->have_history = s->have_rows = 0;
+    s->have_history = s->have_rows = s->have_local = 0;
     s->lift = -1.0f;
     s->visible = 0.0f;
     s->face = 0.0f;
@@ -132,6 +137,46 @@ static void build_tone(awc_state *s)
 /* ---- motion and noise -------------------------------------------------- */
 
 static float ramp(float v, float lo, float hi) { return clampf((v - lo) / (hi - lo), 0.0f, 1.0f); }
+
+static void blur_line(const float *in, float *out, int n, int step)
+{
+    float sum = 0;
+    for (int i = -LOCAL_RADIUS; i <= LOCAL_RADIUS; i++) sum += in[clampi(i, n) * step];
+    for (int i = 0; i < n; i++) {
+        out[i * step] = sum / (2 * LOCAL_RADIUS + 1);
+        sum += in[clampi(i + LOCAL_RADIUS + 1, n) * step] - in[clampi(i - LOCAL_RADIUS, n) * step];
+    }
+}
+
+/* Per-block gain change: positive = brighten, negative = hold back. */
+static void build_local(awc_state *s, float mean)
+{
+    static _Thread_local float a[BH][BW], b[BH][BW];
+    for (int y = 0; y < BH; y++)
+        for (int x = 0; x < BW; x++) {
+            const int16_t *r0 = &s->hist_y[y * BLOCK + 2][x * BLOCK];
+            const int16_t *r1 = &s->hist_y[y * BLOCK + 6][x * BLOCK];
+            a[y][x] = (r0[2] + r0[6] + r1[2] + r1[6]) / (4.0f * 255.0f * (1 << FRAC));
+        }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < BH; y++) blur_line(a[y], b[y], BW, 1);
+        for (int x = 0; x < BW; x++) blur_line(&b[0][x], &a[0][x], BH, BW);
+    }
+    /* Do not brighten shadows that would only show noise. */
+    float up = LOCAL_UP * (1.0f - ramp(s->visible, 4.0f, 9.0f));
+    float rate = s->have_local ? 0.2f : 1.0f;
+    /* Refresh old gain after large motion so a vanished object leaves no tone ghost. */
+    int moving = 0;
+    for (int y = 0; y < BH; y++)
+        for (int x = 0; x < BW; x++) moving += s->weight[y][x] > ONE_Q15 * 9 / 10;
+    if (moving > 16) rate = 1.0f;
+    for (int y = 0; y < BH; y++)
+        for (int x = 0; x < BW; x++) {
+            float e = LOCAL_STRENGTH * (mean - a[y][x]) / (mean + a[y][x] + 0.02f);
+            s->local[y][x] += (clampf(e, -LOCAL_DOWN, up) - s->local[y][x]) * rate;
+        }
+    s->have_local = 1;
+}
 
 /* Move the look's constants with the measured noise. */
 static look_params adapt(awc_state *s)
@@ -291,6 +336,17 @@ static void denoise_row(int16_t *restrict hist, const uint8_t *restrict up,
 static void load_row(int16_t *restrict hist, const uint8_t *restrict src, int n)
 {
     for (int x = 0; x < n; x++) hist[x] = (int16_t)(src[x] << FRAC);
+}
+
+/* luma: limited range 16..235. gain: Q8, already interpolated to pixels. */
+static void local_row(uint8_t *restrict luma, const int16_t *restrict gain)
+{
+    for (int x = 0; x < AWC_W; x++) {
+        int32_t y = luma[x] - 16;
+        y = y < 0 ? 0 : y > 219 ? 219 : y;
+        int32_t d = y * (219 - y) * gain[x];
+        luma[x] = (uint8_t)(16 + y + ((d * 1197 + (1 << 25)) >> 26));
+    }
 }
 
 /* Sharpen luma, colour-correct chroma, pack YUYV. */
@@ -463,6 +519,28 @@ void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *st
     for (int y = 0; y < AWC_H; y++)
         for (int x = 0; x < AWC_W; x++)
             s->luma[y][x] = s->tone[s->hist_y[y][x] >> TONE_SHIFT];
+    if (s->look != AWC_OFF) {
+        int16_t blocks[2][BW], rows[2][AWC_W], gain[AWC_W];
+        int top = -1;
+        build_local(s, mean);
+        for (int y = 0; y < AWC_H; y++) {
+            int q8 = 2 * y + 1 - BLOCK;
+            int b = q8 < 0 ? 0 : q8 / (2 * BLOCK), f = q8 < 0 ? 0 : q8 % (2 * BLOCK);
+            if (b != top) {
+                int next = b + 1 < BH ? b + 1 : b;
+                for (int x = 0; x < BW; x++) {
+                    blocks[0][x] = (int16_t)lrintf(s->local[b][x] * 256.0f);
+                    blocks[1][x] = (int16_t)lrintf(s->local[next][x] * 256.0f);
+                }
+                expand_weights(blocks[0], rows[0]);
+                expand_weights(blocks[1], rows[1]);
+                top = b;
+            }
+            for (int x = 0; x < AWC_W; x++)
+                gain[x] = (int16_t)(rows[0][x] + (((rows[1][x] - rows[0][x]) * f) >> 4));
+            local_row(s->luma[y], gain);
+        }
+    }
     for (int y = 0; y < AWC_H; y++) {
         int16_t skin[AWC_CW];
         for (int x = 0; x < AWC_CW; x++) skin[x] = s->skin[s->luma[y][2 * x]];

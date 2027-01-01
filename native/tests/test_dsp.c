@@ -56,6 +56,49 @@ static void test_tone(void)
     CHECK(awc_lift_for(0, 0.5f, 1.6f) == 1.6f, "lift is limited");
 }
 
+static void test_local_tone(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_BRIGHT);
+    fill(40, 0);
+    for (int y = 0; y < AWC_H; y++) memset(Y + y * AWC_W + AWC_W / 2, 200, AWC_W / 2);
+    awc_process(s, &im, out, &st);
+    double left = 0, right = 0;
+    for (int y = 300; y < 400; y++)
+        for (int x = 100; x < 500; x++) {
+            left += out[2 * (y * AWC_W + x)];
+            right += out[2 * (y * AWC_W + x + 680)];
+        }
+    double global_left = 16 + 219 * awc_tone((40 / 255.0f - 0.02f) / 0.98f, st.lift);
+    double global_right = 16 + 219 * awc_tone((200 / 255.0f - 0.02f) / 0.98f, st.lift);
+    CHECK((right - left) / 40000 < global_right - global_left - 1,
+          "local difference %.2f global %.2f", (right - left) / 40000, global_right - global_left);
+
+    awc_reset(s);
+    for (int y = 0; y < AWC_H; y++)
+        for (int x = 0; x < AWC_W; x++) Y[y * AWC_W + x] = (uint8_t)(x * 255 / (AWC_W - 1));
+    awc_process(s, &im, out, &st);
+    int worst = 0;
+    for (int x = 1; x < AWC_W; x++) {
+        int drop = (int)out[2 * (360 * AWC_W + x - 1)] - out[2 * (360 * AWC_W + x)];
+        if (drop > worst) worst = drop;
+    }
+    CHECK(worst <= 2, "gradient maximum drop %d", worst);
+
+    awc_reset(s);
+    fill(100, 0);
+    awc_process(s, &im, out, &st);
+    int lo = 255, hi = 0;
+    for (size_t i = 0; i < sizeof out; i += 2) {
+        if (out[i] < lo) lo = out[i];
+        if (out[i] > hi) hi = out[i];
+    }
+    CHECK(hi - lo <= 1, "flat frame range %d..%d", lo, hi);
+    awc_destroy(s);
+}
+
 static void test_off_only_converts_range(void)
 {
     awc_state *s = awc_create();
@@ -317,6 +360,7 @@ static void test_jpeg(int sub)
 int main(void)
 {
     test_tone();
+    test_local_tone();
     test_off_only_converts_range();
     test_still_noise_is_reduced();
     test_motion_has_no_trail();
