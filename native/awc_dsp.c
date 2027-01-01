@@ -49,6 +49,7 @@ struct awc_state {
     int16_t weight[BH][BW];              /* Q15 temporal weight per block */
     int16_t weight_row[2][AWC_W];        /* horizontally expanded weights */
     float noise[BINS];
+    float visible;
     uint8_t tone[TONE_SIZE];
     uint8_t ref[256];
     int16_t skin[256];                   /* Q8 red-correction weight by output luma */
@@ -88,6 +89,7 @@ void awc_reset(awc_state *s)
 {
     s->have_history = s->have_rows = 0;
     s->lift = -1.0f;
+    s->visible = 0.0f;
     for (int i = 0; i < BINS; i++) s->noise[i] = 2.0f;
 }
 
@@ -329,6 +331,16 @@ static float measure_stats(awc_state *s, awc_stats *st)
     return linear / n / 255.0f;
 }
 
+/* Noise at the subject's brightness, as the viewer sees it after the tone curve. */
+static float visible_noise(const awc_state *s, float mean, float black)
+{
+    float x = clampf((mean - black) / (1.0f - black), 0.0f, 1.0f);
+    float d = 1.0f + s->lift * x;
+    float slope = (1.0f + s->lift) / (d * d) / (1.0f - black);
+    int bin = clampi((int)(mean * 255.0f * BINS / 256.0f), BINS);
+    return s->noise[bin] * slope * 219.0f / 255.0f;
+}
+
 /* ---- frame ------------------------------------------------------------------- */
 
 void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *stats)
@@ -376,6 +388,8 @@ void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *st
     float want = awc_lift_for((mean - p->black) / (1.0f - p->black), p->target, p->max_lift);
     /* Slow change prevents visible brightness pumping. */
     s->lift = s->lift < 0.0f ? want : s->lift + (want - s->lift) * 0.05f;
+    s->visible += (visible_noise(s, mean, p->black) - s->visible) * 0.1f;
+    stats->visible = s->visible;
     if (s->look_dirty || fabsf(s->lift - s->built_lift) > 0.004f) build_tone(s);
     stats->lift = s->lift;
 

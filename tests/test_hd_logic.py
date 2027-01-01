@@ -82,6 +82,21 @@ class ControllerTests(unittest.TestCase):
         self.assertGreater(c.exit_level(14.0), normal * 1.1)
         self.assertEqual(c.exit_level(500.0), normal)
 
+    def test_noise_decides_only_in_the_grey_zone(self):
+        for light, noise, dim in ((9.0, 0.0, True), (11.5, 1.0, False),
+                                  (11.5, 9.0, True), (12.8, 9.0, True),
+                                  (14.0, 99.0, False)):
+            c = kjhd.ModeController("auto", "hd25")
+            c.noise = noise
+            switches, _ = feed(c, 0.0, 6.0, light)
+            self.assertEqual(bool(switches), dim, (light, noise))
+
+    def test_low_noise_never_returns_to_25_by_itself(self):
+        c = kjhd.ModeController("auto", "hd15")
+        c.noise = 0.0
+        switches, _ = feed(c, 0.0, 6.0, 12.5)
+        self.assertEqual(switches, [])
+
     def test_daemon_detection_accepts_only_unified_entrypoint(self):
         with patch.object(kjhd, "_pid_cmdline", return_value="python3 /opt/advan-workplus-camera run --mode auto"):
             self.assertTrue(kjhd._pid_is_hd(os.getpid()))

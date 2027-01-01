@@ -26,6 +26,7 @@ typedef struct {
     float motion;  /* mean row brightness change since previous frame */
     float noise;   /* estimated noise, mean absolute difference, 0..255 */
     float lift;    /* current tone-curve strength */
+    float visible; /* noise at subject brightness, after tone-curve gain */
 } awc_stats;
 
 typedef struct awc_state awc_state;

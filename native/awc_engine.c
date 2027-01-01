@@ -6,7 +6,7 @@
  *
  * serve commands: "open DEVICE LOOK", "look LOOK", "close", "quit"
  * serve replies : "ready", "opened", "closed", "error TEXT",
- *                 "stat TIME LUMA BANDING MOTION NOISE LIFT" (one per frame)
+ *                 "stat TIME LUMA BANDING MOTION NOISE LIFT VISIBLE" (one per frame)
  * End of stdin means the Python parent is gone: exit. */
 #include "awc_dsp.h"
 #include "awc_jpeg.h"
@@ -112,8 +112,8 @@ static int handle_frame(engine *e)
     awc_process(e->dsp, &img, e->frame, &st);
     if (awc_output_write(e->out, e->frame, AWC_FRAME_BYTES) < 0) return -1;
     e->last_frame = now();
-    printf("stat %.4f %.2f %.3f %.3f %.2f %.3f\n", e->last_frame, st.luma, st.banding,
-           st.motion, st.noise, st.lift);
+    printf("stat %.4f %.2f %.3f %.3f %.2f %.3f %.2f\n", e->last_frame, st.luma, st.banding,
+           st.motion, st.noise, st.lift, st.visible);
     return 0;
 }
 
@@ -230,8 +230,8 @@ static int filter(awc_look look)
         prev = c;
     }
     fprintf(stderr, "frames=%d bad=%d decode_ms=%.2f process_ms=%.2f luma=%.1f banding=%.2f "
-            "noise=%.2f lift=%.2f\n", frames, bad, frames ? decode * 1e3 / frames : 0.0,
-            frames ? process * 1e3 / frames : 0.0, st.luma, st.banding, st.noise, st.lift);
+            "noise=%.2f lift=%.2f visible=%.2f\n", frames, bad, frames ? decode * 1e3 / frames : 0.0,
+            frames ? process * 1e3 / frames : 0.0, st.luma, st.banding, st.noise, st.lift, st.visible);
     awc_destroy(dsp);
     awc_jpeg_destroy(jpeg);
     free(in);

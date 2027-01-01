@@ -37,6 +37,7 @@ class NativeEngine:
     def __init__(self, binary: Path, device: str, slate: Path, samples: "queue.Queue"):
         self.samples = samples
         self.noise: Optional[float] = None
+        self.visible: Optional[float] = None
         self._error: Optional[str] = None
         self._started = False
         self._ready = threading.Event()  # set on "ready" and also when the process ends
@@ -58,10 +59,11 @@ class NativeEngine:
             kind, _, rest = line.strip().partition(" ")
             if kind == "stat":
                 try:
-                    ts, luma, banding, motion, noise, _lift = map(float, rest.split())
+                    ts, luma, banding, motion, noise, _lift, visible = map(float, rest.split())
                 except ValueError:
                     continue
                 self.noise = noise
+                self.visible = visible
                 self.samples.put((ts, luma, banding, motion))
             elif kind == "ready":
                 self._started = True
@@ -84,6 +86,7 @@ class NativeEngine:
 
     def open(self, camera: str, mode: str) -> None:
         self._error = None
+        self.visible = None
         self._send(f"open {camera} {LOOKS[mode]}")
 
     def set_mode(self, mode: str) -> None:

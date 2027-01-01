@@ -548,6 +548,7 @@ class ModeController:
     """Hysteresis + debounce controller for adaptive 25/24 <-> 15/10 fps modes."""
 
     FLIP_WINDOW = 180.0
+    NOISE_LIMIT = float(os.environ.get("ADVPW_CAMERA_NOISE_LIMIT", "5.0"))
 
     def __init__(self, policy: str, start_mode: str, thresholds: Optional[dict] = None):
         self.policy = policy  # auto | 25 | 24 | 15 | 10
@@ -566,6 +567,7 @@ class ModeController:
         self.pending_since = 0.0
         self.suppress_until = 0.0
         self.last_eval = 0.0
+        self.noise: Optional[float] = None  # None = FFmpeg path, light only
 
     @property
     def target_fps(self) -> int:
@@ -647,7 +649,13 @@ class ModeController:
         if self.policy != "auto":
             return None
         if self.current in BRIGHT_MODES:
-            return self.dim_mode if light < self.th["dim_enter"] else None
+            if self.noise is None:
+                dim = light < self.th["dim_enter"]
+            else:
+                dim = light < self.th["dark"] or (
+                    light < self.th["dim_exit"] and self.noise > self.NOISE_LIMIT
+                )
+            return self.dim_mode if dim else None
         if self.current in DIM_MODES:
             return self.bright_mode if light > self.exit_level(now) else None
         return None
@@ -831,6 +839,8 @@ class HDSession:
                 "auto": self.policy == "auto",
                 "engine": "native" if self.engine else "ffmpeg",
                 "noise": self.engine.noise if self.engine and self.active else None,
+                "visible": self.engine.visible if self.engine and self.active else None,
+                "noise_limit": self.controller.NOISE_LIMIT,
             }
             if self.last_error:
                 data["error"] = self.last_error
@@ -1091,6 +1101,7 @@ class HDSession:
                     last_fps = (len(self.samples) - 1) / span if span > 0.15 else 0.0
                     last_luma = sum(v for _, v in self.samples) / len(self.samples)
                     last_banding = sum(v for _, v in self.band_samples) / len(self.band_samples)
+                    self.controller.noise = self.engine.visible if self.engine else None
                     new_mode = self.controller.evaluate(now) if self.policy == "auto" else None
                     if new_mode:
                         self.switch_mode(new_mode, now)
@@ -1255,6 +1266,7 @@ class HDSession:
                         last_banding = sum(v for _, v in self.band_samples) / len(self.band_samples)
 
                 prev_mode = self.controller.current
+                self.controller.noise = self.engine.visible if self.engine else None
                 new_mode = self.controller.evaluate(now) if self.policy == "auto" else None
                 if new_mode:
                     self.switch_mode(new_mode, now, prev=prev_mode)

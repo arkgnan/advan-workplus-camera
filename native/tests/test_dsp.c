@@ -124,6 +124,28 @@ static void test_stats_match_controller_scale(void)
     awc_destroy(s);
 }
 
+static float visible_after_noise(int amplitude)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_BRIGHT);
+    for (int f = 0; f < 40; f++) {
+        fill(60, amplitude);
+        awc_process(s, &im, out, &st);
+    }
+    float visible = st.visible;
+    awc_destroy(s);
+    return visible;
+}
+
+static void test_visible_noise_tracks_noise(void)
+{
+    float low = visible_after_noise(1);
+    float high = visible_after_noise(6);
+    CHECK(high > low, "visible low %.2f high %.2f", low, high);
+}
+
 /* Red correction acts on shadows only, like the FFmpeg colorbalance setting. */
 static void test_red_correction_band(void)
 {
@@ -188,6 +210,7 @@ int main(void)
     test_still_noise_is_reduced();
     test_motion_has_no_trail();
     test_stats_match_controller_scale();
+    test_visible_noise_tracks_noise();
     test_red_correction_band();
     test_extremes_stay_in_range();
     test_jpeg(TJSAMP_422);
