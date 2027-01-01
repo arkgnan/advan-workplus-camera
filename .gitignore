@@ -4,4 +4,7 @@ __pycache__/
 .tokensave/
 .serena/
 *.log
+native/awc-engine
+native/test-dsp
+native/*.so
 tests/__pycache__/
