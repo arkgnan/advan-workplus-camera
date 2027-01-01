@@ -59,22 +59,28 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("colorbalance=rm=-0.12:bm=0.015:pl=1", bright)
         self.assertIn("colorbalance=rm=-0.20:bm=0.015:pl=1", dim)
 
-    def test_measured_luma_separates_dark_and_lit_lanes(self):
-        self.assertEqual(kjhd.THRESHOLDS, {"dim_enter": 127.0, "dim_exit": 151.0})
-        dark = kjhd.ModeController("auto", "hd25")
-        switches, t = feed(dark, 0.0, 8.0, 125.3)
-        self.assertEqual([mode for _, mode in switches], ["hd15"])
-        switches, _ = feed(dark, t, t + 8.0, 147.4)
-        self.assertEqual(switches, [])
-        self.assertEqual(dark.current, "hd15")
+    def test_light_index_is_the_same_in_both_lanes(self):
+        for bright, dim in ((125.3, 147.4), (129.0, 154.8)):
+            a = kjhd.light_index(bright, "hd25")
+            b = kjhd.light_index(dim, "hd15")
+            self.assertLess(abs(a - b) / a, 0.05, (bright, dim, a, b))
 
-        lit = kjhd.ModeController("auto", "hd25")
-        switches, _ = feed(lit, 0.0, 8.0, 129.0)
-        self.assertEqual(switches, [])
-        self.assertEqual(lit.current, "hd25")
-        lit.current = "hd15"
-        switches, _ = feed(lit, 8.0, 16.0, 154.8)
-        self.assertEqual([mode for _, mode in switches], ["hd25"])
+    def test_measured_rooms_pick_the_right_lane(self):
+        cases = (("hd25", 125.3, ["hd15"]), ("hd15", 147.4, []),
+                 ("hd25", 129.0, []), ("hd15", 154.8, ["hd25"]))
+        for mode, luma, expected in cases:
+            c = kjhd.ModeController("auto", mode)
+            switches, _ = feed(c, 0.0, 8.0, kjhd.light_index(luma, mode))
+            self.assertEqual([m for _, m in switches], expected, (mode, luma))
+
+    def test_flipping_widens_the_gap_then_recovers(self):
+        c = kjhd.ModeController("auto", "hd15")
+        normal = c.exit_level(0.0)
+        c.flips.extend((1.0, 5.0))
+        self.assertEqual(c.exit_level(6.0), normal)
+        c.flips.extend((9.0, 13.0))
+        self.assertGreater(c.exit_level(14.0), normal * 1.1)
+        self.assertEqual(c.exit_level(500.0), normal)
 
     def test_daemon_detection_accepts_only_unified_entrypoint(self):
         with patch.object(kjhd, "_pid_cmdline", return_value="python3 /opt/advan-workplus-camera run --mode auto"):

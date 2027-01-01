@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+from functools import lru_cache
 import json
 import math
 import os
@@ -125,8 +126,9 @@ LOW_LIGHT_FILTER = FILTER.replace(
 # Center-region thresholds avoid a bright wall/lamp masking a dark face.
 # The tap is 64x36, and the central 50% x / 61% y region is used for Auto.
 THRESHOLDS = {
-    "dim_enter": float(os.environ.get("ADVPW_CAMERA_DIM_ENTER", "127")),
-    "dim_exit": float(os.environ.get("ADVPW_CAMERA_DIM_EXIT", "151")),
+    "dark": float(os.environ.get("ADVPW_CAMERA_LIGHT_DARK", "10.5")),
+    "dim_enter": float(os.environ.get("ADVPW_CAMERA_LIGHT_ENTER", "12.2")),
+    "dim_exit": float(os.environ.get("ADVPW_CAMERA_LIGHT_EXIT", "13.0")),
 }
 
 # hidden test hook, scales the luma used for decisions only
@@ -149,6 +151,37 @@ DIM_MODES = (camera_controls.HD_PRIMARY["dim"], camera_controls.HD_FALLBACK["dim
 ALL_MODES = BRIGHT_MODES + DIM_MODES
 LANE = {m: "bright" for m in BRIGHT_MODES}
 LANE.update({m: "dim" for m in DIM_MODES})
+
+# Must match ref_contrast/ref_gamma in native/awc_dsp.c and eq filters above.
+REF_CURVE = {"bright": (1.03, 1.45), "dim": (1.08, 1.55)}
+# Measured values are provisional until Task 15.
+BLACK_LEVEL = {"bright": 0.0, "dim": 0.0}
+RESPONSE = {"bright": 1.0, "dim": 0.917}
+
+
+@lru_cache(maxsize=4096)
+def _camera_level(luma: float, lane: str) -> float:
+    """Undo reference curve: reported luma 0..255 -> camera level 0..1."""
+    contrast, gamma = REF_CURVE[lane]
+    target, low, high = luma / 255.0, 0.0, 1.0
+    for _ in range(20):
+        middle = (low + high) / 2
+        v = max(0.0, contrast * (middle - 0.5) + 0.5)
+        if v * 0.15 + v ** (1 / gamma) * 0.85 < target:
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+def light_index(luma: float, mode: str) -> float:
+    """Scene brightness on one scale; about 12.5 = limit 25 fps."""
+    lane = LANE[mode]
+    black = BLACK_LEVEL[lane]
+    level = max(0.0, (_camera_level(round(luma, 1), lane) - black) / (1 - black))
+    exposure = camera_controls.HD_PROFILES[mode].exposure_time / 400
+    return 100 * level ** 2.2 / (exposure * RESPONSE[lane])
+
 ALTERNATE = {
     BRIGHT_MODES[0]: BRIGHT_MODES[1],
     BRIGHT_MODES[1]: BRIGHT_MODES[0],
@@ -514,6 +547,8 @@ class StatsReader(threading.Thread):
 class ModeController:
     """Hysteresis + debounce controller for adaptive 25/24 <-> 15/10 fps modes."""
 
+    FLIP_WINDOW = 180.0
+
     def __init__(self, policy: str, start_mode: str, thresholds: Optional[dict] = None):
         self.policy = policy  # auto | 25 | 24 | 15 | 10
         self.current = start_mode
@@ -526,6 +561,7 @@ class ModeController:
         if thresholds:
             self.th.update(thresholds)
         self.window: deque[tuple[float, float]] = deque()
+        self.flips: deque[float] = deque()
         self.pending: Optional[str] = None
         self.pending_since = 0.0
         self.suppress_until = 0.0
@@ -600,13 +636,20 @@ class ModeController:
             return "hd10"
         return "off"
 
-    def _candidate(self, luma: float) -> Optional[str]:
+    def exit_level(self, now: float) -> float:
+        """Raise dim exit threshold after repeated mode flips."""
+        while self.flips and self.flips[0] < now - self.FLIP_WINDOW:
+            self.flips.popleft()
+        extra = max(0, len(self.flips) - 2)
+        return self.th["dim_exit"] * min(1.25, 1.08 ** extra)
+
+    def _candidate(self, light: float, now: float) -> Optional[str]:
         if self.policy != "auto":
             return None
         if self.current in BRIGHT_MODES:
-            return self.dim_mode if luma < self.th["dim_enter"] else None
+            return self.dim_mode if light < self.th["dim_enter"] else None
         if self.current in DIM_MODES:
-            return self.bright_mode if luma > self.th["dim_exit"] else None
+            return self.bright_mode if light > self.exit_level(now) else None
         return None
 
     def evaluate(self, now: float) -> Optional[str]:
@@ -624,7 +667,7 @@ class ModeController:
         avg = self.average()
         if avg is None:
             return None
-        cand = self._candidate(avg)
+        cand = self._candidate(avg, now)
         if cand is None:
             self.pending = None
             return None
@@ -636,6 +679,7 @@ class ModeController:
             return None
         self.current = cand
         self.pending = None
+        self.flips.append(now)
         self.reset_window(now)
         return cand
 
@@ -775,6 +819,8 @@ class HDSession:
                 "measured_fps": round(fps, 1),
                 "display_fps": rounded_fps(fps) if fps > 0 else 0,
                 "luma": round(luma, 1) if luma is not None else None,
+                "light_index": (round(light_index(luma, self.controller.current), 1)
+                                if luma is not None and self.controller.current != "off" else None),
                 "banding": round(banding, 2) if banding is not None else None,
                 "banding_detected": banding is not None and banding >= BANDING_LIMIT,
                 "power_line_frequency_hz": 50,
@@ -1030,8 +1076,9 @@ class HDSession:
                     self.samples.append((ts, luma))
                     self.band_samples.append((ts, banding))
                     self.motion_samples.append((ts, motion))
-                    if self.active:
-                        self.controller.add(ts, luma * self.luma_scale)
+                    if self.active and self.controller.current != "off":
+                        self.controller.add(
+                            ts, light_index(luma, self.controller.current) * self.luma_scale)
                 cutoff = now - 2.0
                 while self.samples and self.samples[0][0] < cutoff:
                     self.samples.popleft()
@@ -1188,7 +1235,9 @@ class HDSession:
                     self.samples.append((ts, luma))
                     self.band_samples.append((ts, banding))
                     self.motion_samples.append((ts, motion))
-                    self.controller.add(ts, luma * self.luma_scale)
+                    if self.controller.current != "off":
+                        self.controller.add(
+                            ts, light_index(luma, self.controller.current) * self.luma_scale)
                 cutoff = now - 2.0
                 while self.samples and self.samples[0][0] < cutoff:
                     self.samples.popleft()
