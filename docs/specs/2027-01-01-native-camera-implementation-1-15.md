@@ -2,7 +2,7 @@
 
 Tanggal: 2027-01-01  
 Rujukan: `docs/plans/2027-01-01-native-camera-engine.md`  
-Commit final: `981fbbf` calibration, `43088f1` spec, `ef6947d` tray test.
+Commits terkait: `981fbbf` calibration, `ef6947d` tray test, `95836c3`/`ea4fc07` spec.
 
 ## Ringkasan
 
