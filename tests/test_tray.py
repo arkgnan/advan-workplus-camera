@@ -123,8 +123,18 @@ class TraySettingsTests(unittest.TestCase):
     def test_stopped_header_is_concise(self):
         self.tray.hd_active = False
         self.tray.hd_starting = False
+        self.tray.session_ready = False
         self.tray.update_ui()
         self.assertEqual(self.tray.header.text(), "Advan WorkPlus Camera — Berhenti")
+
+    def test_idle_session_header_shows_virtual_camera_ready(self):
+        self.tray.hd_active = False
+        self.tray.hd_starting = False
+        self.tray.session_ready = True
+        self.tray.update_ui()
+        self.assertEqual(
+            self.tray.header.text(), "Advan WorkPlus Camera — Siaga · webcam tertutup"
+        )
 
     def test_active_toggle_deactivates_webcam_without_stopping_session(self):
         self.tray.hd_active = True
