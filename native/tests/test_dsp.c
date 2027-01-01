@@ -1,0 +1,197 @@
+/* Unit tests for the image pipeline. Synthetic frames only, no camera. */
+#include "awc_dsp.h"
+#include "awc_jpeg.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <turbojpeg.h>
+
+static int failures;
+#define CHECK(cond, ...) do { if (!(cond)) { failures++; \
+    printf("FAIL %s:%d %s | ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); puts(""); } } while (0)
+
+static uint8_t Y[AWC_W * AWC_H], U[AWC_CW * AWC_H], V[AWC_CW * AWC_H];
+static uint8_t out[AWC_W * AWC_H * 2];
+static uint32_t seed = 1;
+
+static int noise(int amplitude)
+{
+    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+    return (int)(seed % (unsigned)(2 * amplitude + 1)) - amplitude;
+}
+
+static void fill(int level, int amplitude)
+{
+    for (size_t i = 0; i < sizeof Y; i++) Y[i] = (uint8_t)(level + (amplitude ? noise(amplitude) : 0));
+    memset(U, 128, sizeof U);
+    memset(V, 128, sizeof V);
+}
+
+static awc_image image(void) { return (awc_image){Y, U, V, AWC_W, AWC_CW, 0}; }
+
+static double luma_std(void)
+{
+    double s = 0, q = 0, n = 0;
+    for (size_t i = 0; i < sizeof out; i += 2) { s += out[i]; q += out[i] * out[i]; n++; }
+    return sqrt(q / n - s / n * s / n);
+}
+
+static void test_tone(void)
+{
+    CHECK(awc_tone(0, 1.5f) == 0, "black stays black");
+    CHECK(fabsf(awc_tone(1, 1.5f) - 1) < 1e-5f, "white stays white");
+    for (int i = 1; i <= 100; i++) CHECK(awc_tone(i / 100.f, 1.6f) > awc_tone((i - 1) / 100.f, 1.6f), "step %d", i);
+    float k = awc_lift_for(0.3f, 0.5f, 5);
+    CHECK(fabsf(awc_tone(0.3f, k) - 0.5f) < 1e-4f, "lift reaches target");
+    CHECK(awc_lift_for(0.7f, 0.5f, 5) == 0, "bright scene not lifted");
+    CHECK(awc_lift_for(0, 0.5f, 1.6f) == 1.6f, "lift is limited");
+}
+
+static void test_off_only_converts_range(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_OFF);
+    int in[3] = {0, 128, 255}, want[3] = {16, 126, 235};
+    for (int i = 0; i < 3; i++) {
+        fill(in[i], 0);
+        awc_process(s, &im, out, &st);
+        CHECK(abs(out[0] - want[i]) <= 1, "in %d out %d", in[i], out[0]);
+        CHECK(out[1] == 128 && out[3] == 128, "neutral chroma %d %d", out[1], out[3]);
+    }
+    awc_destroy(s);
+}
+
+static void test_still_noise_is_reduced(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_DIM);
+    double first = 0;
+    for (int f = 0; f < 40; f++) {
+        fill(60, 6);
+        awc_process(s, &im, out, &st);
+        if (f == 0) first = luma_std();
+    }
+    double last = luma_std();
+    CHECK(last < first * 0.4, "first %.2f last %.2f", first, last);
+    awc_destroy(s);
+}
+
+/* A moved object must reach its new brightness at once: no ghost trail. */
+static void test_motion_has_no_trail(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_DIM);
+    for (int f = 0; f < 40; f++) {
+        fill(60, 4);
+        if (f < 39)
+            for (int y = 300; y < 420; y++) memset(Y + y * AWC_W + 600, 180, 120);
+        awc_process(s, &im, out, &st);
+    }
+    double inside = 0, outside = 0;
+    for (int y = 320; y < 400; y++)
+        for (int x = 0; x < 80; x++) {
+            inside += out[2 * (y * AWC_W + 620 + x)];
+            outside += out[2 * (y * AWC_W + 200 + x)];
+        }
+    CHECK(fabs(inside - outside) / 6400 < 3, "ghost %.2f", (inside - outside) / 6400);
+    awc_destroy(s);
+}
+
+static void test_stats_match_controller_scale(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_BRIGHT);
+    fill(100, 0);
+    awc_process(s, &im, out, &st);
+    /* eq=contrast=1.03:gamma=1.45:gamma_weight=0.85 maps 100 to 126 */
+    CHECK(fabsf(st.luma - 126) <= 2, "luma %.1f", st.luma);
+    CHECK(st.banding < 0.01f, "banding %.2f", st.banding);
+    CHECK(st.motion == 0, "motion %.2f", st.motion);
+    for (int y = 0; y < AWC_H; y++) memset(Y + y * AWC_W, (y / 20) % 2 ? 110 : 90, AWC_W);
+    awc_reset(s);
+    awc_process(s, &im, out, &st);
+    CHECK(st.banding > 5, "banding %.2f", st.banding);
+    awc_destroy(s);
+}
+
+/* Red correction acts on shadows only, like the FFmpeg colorbalance setting. */
+static void test_red_correction_band(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_BRIGHT);
+    fill(34, 0);
+    awc_process(s, &im, out, &st);
+    CHECK(out[0] > 50 && out[0] < 80, "shadow level %d", out[0]);
+    CHECK(out[3] <= 119 && out[1] >= 131, "shadow chroma %d %d", out[1], out[3]);
+    awc_reset(s);
+    fill(140, 0);
+    awc_process(s, &im, out, &st);
+    CHECK(out[1] == 128 && out[3] == 128, "bright chroma %d %d", out[1], out[3]);
+    awc_destroy(s);
+}
+
+static void test_extremes_stay_in_range(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    for (int look = AWC_OFF; look <= AWC_DIM; look++) {
+        awc_set_look(s, look);
+        for (int f = 0; f < 6; f++) {
+            for (size_t i = 0; i < sizeof Y; i++) Y[i] = noise(1) > 0 ? 255 : 0;
+            for (size_t i = 0; i < sizeof U; i++) { U[i] = noise(1) > 0 ? 255 : 0; V[i] = 255 - U[i]; }
+            awc_process(s, &im, out, &st);
+            int lo = 255, hi = 0;
+            for (size_t i = 0; i < sizeof out; i++) { if (out[i] < lo) lo = out[i]; if (out[i] > hi) hi = out[i]; }
+            CHECK(lo >= 15 && hi <= 240, "look %d range %d..%d", look, lo, hi);
+        }
+    }
+    awc_destroy(s);
+}
+
+static void test_jpeg(int sub)
+{
+    awc_jpeg *j = awc_jpeg_create();
+    tjhandle tj = tjInitCompress();
+    unsigned char *jpg = NULL;
+    unsigned long size = 0;
+    static uint8_t rgb[AWC_W * AWC_H * 3];
+    memset(rgb, 90, sizeof rgb);
+    CHECK(tjCompress2(tj, rgb, AWC_W, 0, AWC_H, TJPF_RGB, &jpg, &size, sub, 85, 0) == 0, "encode");
+    awc_image im;
+    CHECK(awc_jpeg_decode(j, jpg, size, &im) == 0, "decode");
+    CHECK(im.chroma_vshift == (sub == TJSAMP_420), "vshift %d", im.chroma_vshift);
+    CHECK(abs(im.y[5000] - 90) <= 1 && im.u[5000] == 128, "pixels %d %d", im.y[5000], im.u[5000]);
+    CHECK(awc_jpeg_decode(j, jpg, size / 2, &im) == -1, "cut frame rejected");
+    CHECK(awc_jpeg_decode(j, jpg, 0, &im) == -1, "empty frame rejected");
+    tjFree(jpg);
+    tjDestroy(tj);
+    awc_jpeg_destroy(j);
+}
+
+int main(void)
+{
+    test_tone();
+    test_off_only_converts_range();
+    test_still_noise_is_reduced();
+    test_motion_has_no_trail();
+    test_stats_match_controller_scale();
+    test_red_correction_band();
+    test_extremes_stay_in_range();
+    test_jpeg(TJSAMP_422);
+    test_jpeg(TJSAMP_420);
+    puts(failures ? "FAILED" : "OK");
+    return failures != 0;
+}

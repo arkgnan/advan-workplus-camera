@@ -1,0 +1,393 @@
+/* Order matters: denoise first, brighten second, sharpen last.
+ * Loops are plain C written so GCC/Clang vectorise them (AVX2 with
+ * -O3 -march=native). Keep loop bodies free of branches and calls. */
+#include "awc_dsp.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define BLOCK 8
+#define BW (AWC_W / BLOCK)
+#define BH (AWC_H / BLOCK)
+#define BINS 8            /* noise is tracked separately per brightness band */
+#define FRAC 7            /* history keeps 7 fractional bits */
+#define ONE_Q15 32767
+#define TONE_SHIFT 3      /* 15-bit history value -> 12-bit LUT index */
+#define TONE_SIZE 4096
+/* FFmpeg colorbalance "midtones" peak near output level 64, not 128 (measured).
+ * 2.0 reproduces that; a smaller value moves the correction to brighter areas. */
+#define SKIN_BAND 2.0f
+#define STAT_W 64
+#define STAT_H 36
+
+typedef struct {
+    float alpha_min;      /* weight of the new frame in still areas */
+    float black;          /* input level mapped to black, removes haze */
+    float target;         /* wanted centre brightness after tone curve, 0..1 */
+    float max_lift;       /* limit for tone curve strength */
+    float saturation;
+    float shift_u, shift_v; /* red correction, 8-bit units */
+    int sharpen;          /* Q8 sharpening amount */
+    int core;             /* detail smaller than this is treated as noise */
+    /* Same constants as the FFmpeg eq filter; used only so reported luma
+     * stays comparable with THRESHOLDS in the Python controller. */
+    float ref_contrast, ref_gamma;
+} look_params;
+
+static const look_params LOOKS[] = {
+    [AWC_OFF]    = {1.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.0f,   0.0f,   0, 0, 1.00f, 1.00f},
+    [AWC_BRIGHT] = {0.25f, 0.02f, 0.58f, 1.2f, 0.98f, 5.0f, -11.0f, 110, 2, 1.03f, 1.45f},
+    [AWC_DIM]    = {0.12f, 0.03f, 0.54f, 1.6f, 0.95f, 7.5f, -18.0f,  90, 3, 1.08f, 1.55f},
+};
+
+struct awc_state {
+    int16_t hist_y[AWC_H][AWC_W];
+    int16_t hist_u[AWC_H][AWC_CW];
+    int16_t hist_v[AWC_H][AWC_CW];
+    uint8_t luma[AWC_H][AWC_W];          /* toned luma before sharpening */
+    int16_t weight[BH][BW];              /* Q15 temporal weight per block */
+    int16_t weight_row[2][AWC_W];        /* horizontally expanded weights */
+    float noise[BINS];
+    uint8_t tone[TONE_SIZE];
+    uint8_t ref[256];
+    int16_t skin[256];                   /* Q8 red-correction weight by output luma */
+    float rows[STAT_H];
+    float lift, built_lift;
+    int have_history, have_rows, look_dirty;
+    awc_look look;
+};
+
+static int clampi(int v, int n) { return v < 0 ? 0 : v >= n ? n - 1 : v; }
+static float maxf(float a, float b) { return a > b ? a : b; }
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+float awc_tone(float x, float lift) { return x * (1.0f + lift) / (1.0f + lift * x); }
+
+float awc_lift_for(float mean, float target, float max_lift)
+{
+    if (mean < 0.02f) mean = 0.02f;
+    if (mean >= target) return 0.0f;
+    return clampf((target - mean) / (mean * (1.0f - target)), 0.0f, max_lift);
+}
+
+awc_state *awc_create(void)
+{
+    size_t size = (sizeof(awc_state) + 63) & ~(size_t)63;
+    awc_state *s = aligned_alloc(64, size);
+    if (!s) return NULL;
+    memset(s, 0, size);
+    awc_set_look(s, AWC_BRIGHT);
+    awc_reset(s);
+    return s;
+}
+
+void awc_destroy(awc_state *s) { free(s); }
+
+void awc_reset(awc_state *s)
+{
+    s->have_history = s->have_rows = 0;
+    s->lift = -1.0f;
+    for (int i = 0; i < BINS; i++) s->noise[i] = 2.0f;
+}
+
+void awc_set_look(awc_state *s, awc_look look)
+{
+    const look_params *p = &LOOKS[look];
+    s->look = look;
+    s->look_dirty = 1;
+    for (int i = 0; i < 256; i++) {
+        float v = i / 255.0f;
+        if (look != AWC_OFF) {
+            v = p->ref_contrast * (v - 0.5f) + 0.5f;
+            v = v <= 0.0f ? 0.0f : v * 0.15f + powf(v, 1.0f / p->ref_gamma) * 0.85f;
+        }
+        s->ref[i] = (uint8_t)clampf(v * 255.0f + 0.5f, 0.0f, 255.0f);
+        float l = i / 255.0f * SKIN_BAND;
+        float w = clampf((l - 0.333f) * 4.0f + 0.5f, 0.0f, 1.0f)
+                * clampf((0.667f - l) * 4.0f + 0.5f, 0.0f, 1.0f);
+        s->skin[i] = (int16_t)(w * 256.0f + 0.5f);
+    }
+}
+
+static void build_tone(awc_state *s)
+{
+    float black = LOOKS[s->look].black;
+    for (int i = 0; i < TONE_SIZE; i++) {
+        float x = i * (float)(1 << TONE_SHIFT) / (255.0f * (1 << FRAC));
+        x = clampf((x - black) / (1.0f - black), 0.0f, 1.0f);
+        s->tone[i] = (uint8_t)(16.0f + 219.0f * awc_tone(x, s->lift) + 0.5f);
+    }
+    s->built_lift = s->lift;
+    s->look_dirty = 0;
+}
+
+/* ---- motion and noise -------------------------------------------------- */
+
+static float ramp(float v, float lo, float hi) { return clampf((v - lo) / (hi - lo), 0.0f, 1.0f); }
+
+static void measure_blocks(awc_state *s, const awc_image *in)
+{
+    static _Thread_local float mad[BH][BW], shift[BH][BW];
+    static _Thread_local uint8_t bin[BH][BW];
+    static _Thread_local int16_t raw[BH][BW];
+    unsigned hist[BINS][256] = {{0}};
+    unsigned count[BINS] = {0};
+
+    for (int by = 0; by < BH; by++) {
+        int32_t sad[BW] = {0}, sum[BW] = {0}, level[BW] = {0};
+        for (int r = 0; r < BLOCK; r += 2) { /* every second row is enough */
+            const uint8_t *cur = in->y + (size_t)(by * BLOCK + r) * in->y_stride;
+            const int16_t *old = s->hist_y[by * BLOCK + r];
+            for (int bx = 0; bx < BW; bx++) {
+                int a = 0, d = 0, l = 0;
+                for (int k = 0; k < BLOCK; k++) {
+                    int c = cur[bx * BLOCK + k];
+                    int e = c - ((old[bx * BLOCK + k] + (1 << (FRAC - 1))) >> FRAC);
+                    a += e < 0 ? -e : e;
+                    d += e;
+                    l += c;
+                }
+                sad[bx] += a;
+                sum[bx] += d;
+                level[bx] += l;
+            }
+        }
+        for (int bx = 0; bx < BW; bx++) {
+            mad[by][bx] = sad[bx] / 32.0f;
+            shift[by][bx] = abs(sum[bx]) / 32.0f;
+            int b = level[bx] / 32 * BINS / 256;
+            bin[by][bx] = (uint8_t)b;
+            int h = sad[bx] / 4; /* 1/8 grey level per histogram step */
+            hist[b][h > 255 ? 255 : h]++;
+            count[b]++;
+        }
+    }
+
+    /* Most of a webcam scene is still, so the lower half is pure noise. */
+    for (int b = 0; b < BINS; b++) {
+        if (count[b] < 40) continue;
+        unsigned want = count[b] * 45 / 100, seen = 0;
+        int h = 0;
+        while (h < 255 && (seen += hist[b][h]) <= want) h++;
+        float n = clampf(h / 8.0f, 0.5f, 10.0f);
+        s->noise[b] += (n - s->noise[b]) * 0.1f;
+    }
+
+    float lo = LOOKS[s->look].alpha_min;
+    for (int by = 0; by < BH; by++)
+        for (int bx = 0; bx < BW; bx++) {
+            float n = s->noise[bin[by][bx]], near_mad = 0, near_shift = 0;
+            for (int j = by - 1; j <= by + 1; j++)
+                for (int i = bx - 1; i <= bx + 1; i++) {
+                    near_mad += mad[clampi(j, BH)][clampi(i, BW)];
+                    near_shift += shift[clampi(j, BH)][clampi(i, BW)];
+                }
+            /* One block alone must differ a lot; a 3x3 group may differ less. */
+            float m = maxf(ramp(mad[by][bx] / n, 3.0f, 5.0f), ramp(near_mad / (9.0f * n), 2.0f, 3.0f));
+            float d = maxf(ramp(shift[by][bx] / n, 2.0f, 3.0f), ramp(near_shift / (9.0f * n), 1.2f, 2.0f));
+            float w = lo + (1.0f - lo) * maxf(m, d);
+            raw[by][bx] = (int16_t)(w * ONE_Q15);
+        }
+
+    /* Grow moving areas by one block so object edges do not leave trails. */
+    for (int by = 0; by < BH; by++)
+        for (int bx = 0; bx < BW; bx++) {
+            int16_t w = 0;
+            for (int j = by ? by - 1 : 0; j <= by + 1 && j < BH; j++)
+                for (int i = bx ? bx - 1 : 0; i <= bx + 1 && i < BW; i++)
+                    if (raw[j][i] > w) w = raw[j][i];
+            s->weight[by][bx] = w;
+        }
+}
+
+static void expand_weights(const int16_t *blocks, int16_t *row)
+{
+    for (int x = 0; x < AWC_W; x++) {
+        int p = 2 * x + 1 - BLOCK; /* distance from first block centre, half pixels */
+        int b = p < 0 ? 0 : p / (2 * BLOCK);
+        int n = b + 1 < BW ? b + 1 : b;
+        int f = p < 0 ? 0 : p % (2 * BLOCK);
+        row[x] = (int16_t)((blocks[b] * (2 * BLOCK - f) + blocks[n] * f) / (2 * BLOCK));
+    }
+}
+
+/* ---- row kernels --------------------------------------------------------- */
+
+/* Limited 3x3 blur (stronger where the temporal filter is weak), then
+ * recursive temporal blend: hist += (input - hist) * weight. */
+static void denoise_row(int16_t *restrict hist, const uint8_t *restrict up,
+                        const uint8_t *restrict mid, const uint8_t *restrict down,
+                        const int16_t *restrict weight, int n, int step, int limit)
+{
+    int16_t lim = (int16_t)(limit);
+    for (int x = step; x < n - step; x++) {
+        int16_t blur = (int16_t)(up[x - step] + 2 * up[x] + up[x + step]
+                     + 2 * mid[x - step] + 4 * mid[x] + 2 * mid[x + step]
+                     + down[x - step] + 2 * down[x] + down[x + step]);
+        int16_t cur = (int16_t)(mid[x] << FRAC);
+        int16_t d = (int16_t)((blur << (FRAC - 4)) - cur);
+        d = d > lim ? lim : d;
+        d = d < -lim ? (int16_t)-lim : d;
+        int16_t w = weight[x];
+        int16_t in = (int16_t)(cur + ((d * w) >> 15));
+        int16_t e = (int16_t)(in - hist[x]);
+        hist[x] = (int16_t)(hist[x] + ((e * w + (1 << 14)) >> 15));
+    }
+    for (int k = 0; k < 2 * step; k++) { /* borders: temporal only */
+        int x = k < step ? k : n - 1 - (k - step);
+        int e = (mid[x] << FRAC) - hist[x];
+        hist[x] = (int16_t)(hist[x] + ((e * weight[x] + (1 << 14)) >> 15));
+    }
+}
+
+static void load_row(int16_t *restrict hist, const uint8_t *restrict src, int n)
+{
+    for (int x = 0; x < n; x++) hist[x] = (int16_t)(src[x] << FRAC);
+}
+
+/* Sharpen luma, colour-correct chroma, pack YUYV. */
+static void finish_row(uint8_t *restrict out, const uint8_t *restrict up,
+                       const uint8_t *restrict mid, const uint8_t *restrict down,
+                       const int16_t *restrict u, const int16_t *restrict v,
+                       const int16_t *restrict skin, const look_params *p)
+{
+    uint8_t y[AWC_W], cu[AWC_CW], cv[AWC_CW];
+    int16_t amount = (int16_t)p->sharpen, core = (int16_t)p->core;
+    y[0] = mid[0];
+    y[AWC_W - 1] = mid[AWC_W - 1];
+    for (int x = 1; x < AWC_W - 1; x++) {
+        int16_t blur = (int16_t)(up[x - 1] + 2 * up[x] + up[x + 1]
+                     + 2 * mid[x - 1] + 4 * mid[x] + 2 * mid[x + 1]
+                     + down[x - 1] + 2 * down[x] + down[x + 1] + 8);
+        int16_t d = (int16_t)(mid[x] - (blur >> 4));
+        int16_t a = (int16_t)(d < 0 ? -d : d);
+        a = (int16_t)(a - core);
+        a = a < 0 ? 0 : a;
+        a = a > 24 ? 24 : a; /* limits halos */
+        a = (int16_t)((a * amount) >> 8);
+        int16_t r = (int16_t)(mid[x] + (d < 0 ? -a : a));
+        r = r < 16 ? 16 : r;
+        y[x] = (uint8_t)(r > 235 ? 235 : r);
+    }
+    /* 224/255 converts full-range chroma to limited range. */
+    int32_t gain = (int32_t)(p->saturation * 224.0f / 255.0f * 4096.0f + 0.5f);
+    int32_t su = (int32_t)lrintf(p->shift_u * 16.0f), sv = (int32_t)lrintf(p->shift_v * 16.0f);
+    for (int x = 0; x < AWC_CW; x++) {
+        int32_t w = skin[x];
+        int32_t a = ((u[x] - (128 << FRAC)) * gain >> 12) + (su * w >> 5) + (128 << FRAC) + 64;
+        int32_t b = ((v[x] - (128 << FRAC)) * gain >> 12) + (sv * w >> 5) + (128 << FRAC) + 64;
+        a >>= FRAC;
+        b >>= FRAC;
+        a = a < 16 ? 16 : a > 240 ? 240 : a;
+        b = b < 16 ? 16 : b > 240 ? 240 : b;
+        cu[x] = (uint8_t)a;
+        cv[x] = (uint8_t)b;
+    }
+    for (int x = 0; x < AWC_CW; x++) {
+        out[4 * x] = y[2 * x];
+        out[4 * x + 1] = cu[x];
+        out[4 * x + 2] = y[2 * x + 1];
+        out[4 * x + 3] = cv[x];
+    }
+}
+
+/* ---- statistics ------------------------------------------------------------ */
+
+static float measure_stats(awc_state *s, awc_stats *st)
+{
+    float rows[STAT_H], centre = 0, linear = 0, res = 0, change = 0;
+    int n = 0;
+    for (int y = 0; y < STAT_H; y++) {
+        const int16_t *h = s->hist_y[y * AWC_H / STAT_H];
+        int sum = 0;
+        for (int x = 0; x < STAT_W; x++) {
+            int v = h[x * AWC_W / STAT_W] >> FRAC;
+            sum += s->ref[v];
+            if (y >= STAT_H * 19 / 100 && y < STAT_H * 81 / 100
+                && x >= STAT_W / 4 && x < STAT_W * 3 / 4) {
+                centre += s->ref[v];
+                linear += v;
+                n++;
+            }
+        }
+        rows[y] = (float)sum / STAT_W;
+    }
+    for (int y = 2; y < STAT_H - 2; y++) {
+        float t = rows[y] - (rows[y - 2] + rows[y - 1] + rows[y] + rows[y + 1] + rows[y + 2]) / 5.0f;
+        res += t * t;
+    }
+    for (int y = 0; y < STAT_H; y++) change += fabsf(rows[y] - s->rows[y]);
+    st->luma = centre / n;
+    st->banding = sqrtf(res / (STAT_H - 4));
+    st->motion = s->have_rows ? change / STAT_H : 0.0f;
+    float noise = 0;
+    for (int b = 0; b < BINS; b++) noise += s->noise[b];
+    st->noise = noise / BINS;
+    memcpy(s->rows, rows, sizeof rows);
+    s->have_rows = 1;
+    return linear / n / 255.0f;
+}
+
+/* ---- frame ------------------------------------------------------------------- */
+
+void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *stats)
+{
+    const look_params *p = &LOOKS[s->look];
+    int vs = in->chroma_vshift, ch = AWC_H >> vs;
+#define YROW(r) (in->y + (size_t)clampi((r), AWC_H) * in->y_stride)
+#define CROW(pl, r) (in->pl + (size_t)clampi((r), ch) * in->c_stride)
+
+    if (!s->have_history || s->look == AWC_OFF) {
+        for (int y = 0; y < AWC_H; y++) {
+            load_row(s->hist_y[y], YROW(y), AWC_W);
+            load_row(s->hist_u[y], CROW(u, y >> vs), AWC_CW);
+            load_row(s->hist_v[y], CROW(v, y >> vs), AWC_CW);
+        }
+        s->have_history = 1;
+    } else {
+        measure_blocks(s, in);
+        float noise = 0;
+        for (int b = 0; b < BINS; b++) noise = maxf(noise, s->noise[b]);
+        int limit_y = (int)(noise * 2.0f * (1 << FRAC));
+        int limit_c = (int)(noise * 3.0f * (1 << FRAC));
+        int top = -1;
+        int16_t wy[AWC_W], wc[AWC_CW];
+        for (int y = 0; y < AWC_H; y++) {
+            int q = 2 * y + 1 - BLOCK;
+            int b = q < 0 ? 0 : q / (2 * BLOCK), f = q < 0 ? 0 : q % (2 * BLOCK);
+            if (b != top) {
+                expand_weights(s->weight[b], s->weight_row[0]);
+                expand_weights(s->weight[b + 1 < BH ? b + 1 : b], s->weight_row[1]);
+                top = b;
+            }
+            const int16_t *w0 = s->weight_row[0], *w1 = s->weight_row[1];
+            for (int x = 0; x < AWC_W; x++)
+                wy[x] = (int16_t)(w0[x] + (((w1[x] - w0[x]) * f) >> 4));
+            for (int x = 0; x < AWC_CW; x++) wc[x] = wy[2 * x];
+            denoise_row(s->hist_y[y], YROW(y - 1), YROW(y), YROW(y + 1), wy, AWC_W, 1, limit_y);
+            int c = y >> vs;
+            denoise_row(s->hist_u[y], CROW(u, c - 2), CROW(u, c), CROW(u, c + 2), wc, AWC_CW, 2, limit_c);
+            denoise_row(s->hist_v[y], CROW(v, c - 2), CROW(v, c), CROW(v, c + 2), wc, AWC_CW, 2, limit_c);
+        }
+    }
+
+    float mean = measure_stats(s, stats);
+    float want = awc_lift_for((mean - p->black) / (1.0f - p->black), p->target, p->max_lift);
+    /* Slow change prevents visible brightness pumping. */
+    s->lift = s->lift < 0.0f ? want : s->lift + (want - s->lift) * 0.05f;
+    if (s->look_dirty || fabsf(s->lift - s->built_lift) > 0.004f) build_tone(s);
+    stats->lift = s->lift;
+
+    for (int y = 0; y < AWC_H; y++)
+        for (int x = 0; x < AWC_W; x++)
+            s->luma[y][x] = s->tone[s->hist_y[y][x] >> TONE_SHIFT];
+    for (int y = 0; y < AWC_H; y++) {
+        int16_t skin[AWC_CW];
+        for (int x = 0; x < AWC_CW; x++) skin[x] = s->skin[s->luma[y][2 * x]];
+        finish_row(yuyv + (size_t)y * AWC_W * 2, s->luma[clampi(y - 1, AWC_H)], s->luma[y],
+                   s->luma[clampi(y + 1, AWC_H)], s->hist_u[y], s->hist_v[y], skin, p);
+    }
+#undef YROW
+#undef CROW
+}
