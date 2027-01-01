@@ -59,19 +59,37 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("colorbalance=rm=-0.12:bm=0.015:pl=1", bright)
         self.assertIn("colorbalance=rm=-0.20:bm=0.015:pl=1", dim)
 
-    def test_light_index_is_the_same_in_both_lanes(self):
-        for bright, dim in ((125.3, 147.4), (129.0, 154.8)):
-            a = kjhd.light_index(bright, "hd25")
-            b = kjhd.light_index(dim, "hd15")
-            self.assertLess(abs(a - b) / a, 0.05, (bright, dim, a, b))
+    def test_measured_pair_indices_separate_room_lanes(self):
+        bright = [kjhd.light_index(x, "hd25") for x in (81.2, 98.9, 131.1)]
+        dim = [kjhd.light_index(x, "hd15") for x in (120.6, 143.2, 178.6)]
+        self.assertAlmostEqual(kjhd.THRESHOLDS["dark"], kjhd.THRESHOLDS["dim_enter"] * 0.85)
+        self.assertLess(max(bright[:2]), kjhd.THRESHOLDS["dim_enter"])
+        self.assertGreater(bright[2], kjhd.THRESHOLDS["dim_enter"])
+        self.assertLess(max(dim[:2]), kjhd.THRESHOLDS["dim_exit"])
+        self.assertGreater(dim[2], kjhd.THRESHOLDS["dim_exit"])
 
-    def test_measured_rooms_pick_the_right_lane(self):
-        cases = (("hd25", 125.3, ["hd15"]), ("hd15", 147.4, []),
-                 ("hd25", 129.0, []), ("hd15", 154.8, ["hd25"]))
-        for mode, luma, expected in cases:
-            c = kjhd.ModeController("auto", mode)
+    def test_measured_rooms_choose_requested_fps(self):
+        cases = (("hd25", "hd25", 81.2, 1.28, ["hd15"]),
+                 ("hd25", "hd25", 98.9, 1.26, ["hd15"]),
+                 ("hd25", "hd25", 131.1, 1.17, []),
+                 ("hd15", "hd15", 143.2, 1.04, []),
+                 ("hd15", "hd15", 178.6, 1.32, ["hd25"]))
+        for start, mode, luma, noise, expected in cases:
+            c = kjhd.ModeController("auto", start)
+            c.noise = noise
             switches, _ = feed(c, 0.0, 8.0, kjhd.light_index(luma, mode))
-            self.assertEqual([m for _, m in switches], expected, (mode, luma))
+            self.assertEqual([m for _, m in switches], expected, (start, luma))
+
+    def test_task15_measured_lanes_and_noise_limit(self):
+        self.assertEqual(kjhd.BLACK_LEVEL, {"bright": 0.073468, "dim": 0.138385})
+        self.assertEqual(kjhd.RESPONSE, {"bright": 1.0, "dim": 1.3147})
+        self.assertEqual(kjhd.REF_CURVE["dim"][1], 1.55)
+        self.assertEqual(kjhd.ModeController.NOISE_LIMIT, 1.17)
+        indices = [kjhd.light_index(x, mode) for mode, x in (
+            ("hd25", 81.2), ("hd25", 98.9), ("hd25", 131.1),
+            ("hd15", 120.6), ("hd15", 143.2), ("hd15", 178.6))]
+        for actual, expected in zip(indices, (3.441, 6.67, 15.751, 3.65, 6.87, 14.35)):
+            self.assertAlmostEqual(actual, expected, places=2)
 
     def test_flipping_widens_the_gap_then_recovers(self):
         c = kjhd.ModeController("auto", "hd15")
@@ -86,7 +104,7 @@ class ControllerTests(unittest.TestCase):
         for light, noise, dim in ((9.0, 0.0, True), (11.5, 1.0, False),
                                   (11.5, 9.0, True), (12.8, 9.0, True),
                                   (14.0, 99.0, False)):
-            c = kjhd.ModeController("auto", "hd25")
+            c = kjhd.ModeController("auto", "hd25", {"dark": 10.5, "dim_enter": 12.2, "dim_exit": 13.0})
             c.noise = noise
             switches, _ = feed(c, 0.0, 6.0, light)
             self.assertEqual(bool(switches), dim, (light, noise))
@@ -94,7 +112,7 @@ class ControllerTests(unittest.TestCase):
     def test_low_noise_never_returns_to_25_by_itself(self):
         c = kjhd.ModeController("auto", "hd15")
         c.noise = 0.0
-        switches, _ = feed(c, 0.0, 6.0, 12.5)
+        switches, _ = feed(c, 0.0, 6.0, 2.5)
         self.assertEqual(switches, [])
 
     def test_daemon_detection_accepts_only_unified_entrypoint(self):

@@ -126,9 +126,9 @@ LOW_LIGHT_FILTER = FILTER.replace(
 # Center-region thresholds avoid a bright wall/lamp masking a dark face.
 # The tap is 64x36, and the central 50% x / 61% y region is used for Auto.
 THRESHOLDS = {
-    "dark": float(os.environ.get("ADVPW_CAMERA_LIGHT_DARK", "10.5")),
-    "dim_enter": float(os.environ.get("ADVPW_CAMERA_LIGHT_ENTER", "12.2")),
-    "dim_exit": float(os.environ.get("ADVPW_CAMERA_LIGHT_EXIT", "13.0")),
+    "dark": float(os.environ.get("ADVPW_CAMERA_LIGHT_DARK", "8.5")),
+    "dim_enter": float(os.environ.get("ADVPW_CAMERA_LIGHT_ENTER", "10.0")),
+    "dim_exit": float(os.environ.get("ADVPW_CAMERA_LIGHT_EXIT", "10.5")),
 }
 
 # hidden test hook, scales the luma used for decisions only
@@ -154,9 +154,8 @@ LANE.update({m: "dim" for m in DIM_MODES})
 
 # Must match ref_contrast/ref_gamma in native/awc_dsp.c and eq filters above.
 REF_CURVE = {"bright": (1.03, 1.45), "dim": (1.08, 1.55)}
-# Measured values are provisional until Task 15.
-BLACK_LEVEL = {"bright": 0.0, "dim": 0.0}
-RESPONSE = {"bright": 1.0, "dim": 0.917}
+BLACK_LEVEL = {"bright": 0.073468, "dim": 0.138385}
+RESPONSE = {"bright": 1.0, "dim": 1.3147}
 
 
 @lru_cache(maxsize=4096)
@@ -180,7 +179,7 @@ def light_index(luma: float, mode: str) -> float:
     black = BLACK_LEVEL[lane]
     level = max(0.0, (_camera_level(round(luma, 1), lane) - black) / (1 - black))
     exposure = camera_controls.HD_PROFILES[mode].exposure_time / 400
-    return 100 * level ** 2.2 / (exposure * RESPONSE[lane])
+    return 100 * level ** 1.8 / (exposure * RESPONSE[lane])
 
 ALTERNATE = {
     BRIGHT_MODES[0]: BRIGHT_MODES[1],
@@ -548,7 +547,7 @@ class ModeController:
     """Hysteresis + debounce controller for adaptive 25/24 <-> 15/10 fps modes."""
 
     FLIP_WINDOW = 180.0
-    NOISE_LIMIT = float(os.environ.get("ADVPW_CAMERA_NOISE_LIMIT", "5.0"))
+    NOISE_LIMIT = float(os.environ.get("ADVPW_CAMERA_NOISE_LIMIT", "1.17"))
 
     def __init__(self, policy: str, start_mode: str, thresholds: Optional[dict] = None):
         self.policy = policy  # auto | 25 | 24 | 15 | 10
