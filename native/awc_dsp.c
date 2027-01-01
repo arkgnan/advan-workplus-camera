@@ -38,7 +38,7 @@ typedef struct {
 static const look_params LOOKS[] = {
     [AWC_OFF]    = {1.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.0f,   0.0f,   0, 0, 1.00f, 1.00f},
     [AWC_BRIGHT] = {0.25f, 0.02f, 0.58f, 1.2f, 0.98f, 5.0f, -11.0f, 110, 2, 1.03f, 1.45f},
-    [AWC_DIM]    = {0.12f, 0.03f, 0.54f, 1.6f, 0.95f, 7.5f, -18.0f,  90, 3, 1.08f, 1.55f},
+    [AWC_DIM]    = {0.12f, 0.03f, 0.54f, 1.6f, 0.95f, 7.5f, -18.0f, 200, 0, 1.08f, 1.55f},
 };
 
 struct awc_state {
