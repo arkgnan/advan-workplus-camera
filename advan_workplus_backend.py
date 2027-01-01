@@ -17,9 +17,9 @@ Adaptive target (auto):
                    measured ~15.0 fps), using neutral camera controls
                    (gain 0, gamma 120, lower brightness) so the image stays
                    clean and matches the camera's natural look.  Fallback
-                   16 fps (exposure 625 -> ~15.95 fps).
+                    10 fps (exposure 1000 -> ~10 fps).
   Primary modes are the native 25/15 fps camera intervals with lower measured
-  cadence jitter; 24/16 fps are silent automatic fallbacks (no normal UI
+  cadence jitter; 24/10 fps are silent automatic fallbacks (no normal UI
   option; available only for testing).  Fallback triggers automatically on
   apply errors, rounded-target fps loss, excessive cadence jitter, or unstable
   luma/flicker.  Measured fps are rounded to the nearest integer before being
@@ -136,14 +136,14 @@ MODE_LABELS = {
     "hd25": "25 fps",
     "hd24": "24 fps",
     "hd15": "15 fps",
-    "hd16": "16 fps",
+    "hd10": "10 fps",
     "off": "default pabrik · passthrough",
 }
-TARGET_FPS = {"hd25": 25, "hd24": 24, "hd15": 15, "hd16": 16, "off": 0}
+TARGET_FPS = {"hd25": 25, "hd24": 24, "hd15": 15, "hd10": 10, "off": 0}
 
 # Primary/fallback pairs come from camera_controls so the tray, CLI and docs agree:
 #   bright: primary 25 fps (native interval 0.040 s), fallback 24 fps
-#   dim   : primary 15 fps (native interval 0.067 s), fallback 16 fps
+#   dim   : primary 15 fps (native interval 0.067 s), fallback 10 fps
 BRIGHT_MODES = (camera_controls.HD_PRIMARY["bright"], camera_controls.HD_FALLBACK["bright"])
 DIM_MODES = (camera_controls.HD_PRIMARY["dim"], camera_controls.HD_FALLBACK["dim"])
 ALL_MODES = BRIGHT_MODES + DIM_MODES
@@ -160,7 +160,7 @@ INITIAL_MODE = {
     "25": "hd25",
     "24": "hd24",
     "15": "hd15",
-    "16": "hd16",
+    "10": "hd10",
 }
 
 # Silent automatic fallback.  The target is judged using user-visible
@@ -512,12 +512,12 @@ class StatsReader(threading.Thread):
 
 
 class ModeController:
-    """Hysteresis + debounce controller for adaptive 25/24 <-> 15/16 fps modes."""
+    """Hysteresis + debounce controller for adaptive 25/24 <-> 15/10 fps modes."""
 
     def __init__(self, policy: str, start_mode: str, thresholds: Optional[dict] = None):
-        self.policy = policy  # auto | 25 | 24 | 15 | 16
+        self.policy = policy  # auto | 25 | 24 | 15 | 10
         self.current = start_mode
-        # Lane memory always starts at the primary mode.  A test start in 24/16
+        # Lane memory always starts at the primary mode. A test start in 24/10
         # must not become the remembered user preference.
         self.bright_mode = BRIGHT_MODES[0]
         self.dim_mode = DIM_MODES[0]
@@ -545,7 +545,7 @@ class ModeController:
         # Short window: light-level decisions follow recent frames; the
         # debounce below rejects brief shadows/blips without letting a 2 s
         # moving average linger on a short dark spike.
-        cutoff = now - 0.5
+        cutoff = now - 0.8
         while self.window and self.window[0][0] < cutoff:
             self.window.popleft()
 
@@ -596,8 +596,8 @@ class ModeController:
             return "hd24"
         if policy == "15":
             return self.dim_mode
-        if policy == "16":
-            return "hd16"
+        if policy == "10":
+            return "hd10"
         return "off"
 
     def _candidate(self, luma: float) -> Optional[str]:

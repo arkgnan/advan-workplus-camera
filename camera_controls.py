@@ -21,9 +21,9 @@ PROFILE_FILE = CONFIG_DIR / "profile"
 HD_POLICY_FILE = CONFIG_DIR / "hd-policy"
 HD_REQUEST_FILE = CACHE_DIR / "hd-request.json"
 
-HD_POLICIES = ("auto", "25", "24", "15", "16", "off")
+HD_POLICIES = ("auto", "25", "24", "15", "10", "off")
 HD_PRIMARY = {"bright": "hd25", "dim": "hd15"}
-HD_FALLBACK = {"bright": "hd24", "dim": "hd16"}
+HD_FALLBACK = {"bright": "hd24", "dim": "hd10"}
 
 
 class CameraError(RuntimeError):
@@ -59,7 +59,7 @@ HD_PROFILES = {
     "hd25": CameraProfile("hd25", 400, 8, 32, 40, 120),
     "hd24": CameraProfile("hd24", 417, 8, 32, 40, 120),
     "hd15": CameraProfile("hd15", 667, 6, 48, 40, 120, saturation=112),
-    "hd16": CameraProfile("hd16", 625, 6, 48, 40, 120, saturation=112),
+    "hd10": CameraProfile("hd10", 1000, 6, 48, 40, 120, saturation=112),
 }
 
 _CONTROL_FIELDS = (

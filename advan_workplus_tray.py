@@ -47,7 +47,7 @@ POLICY_LABELS = {
     "25": "Good light",
     "15": "Low light",
     "24": "Fallback terang (uji)",
-    "16": "Fallback redup (uji)",
+    "10": "Fallback redup (uji)",
 }
 
 
@@ -263,10 +263,10 @@ class Tray:
         self.test_menu = QMenu("Pengujian (fallback)", self.menu)
         self.test_24 = QAction("Paksa fallback terang — 24 fps", self.menu)
         self.test_24.triggered.connect(lambda: self.select_policy("24"))
-        self.test_16 = QAction("Paksa fallback redup — 16 fps", self.menu)
-        self.test_16.triggered.connect(lambda: self.select_policy("16"))
+        self.test_10 = QAction("Paksa fallback redup — 10 fps", self.menu)
+        self.test_10.triggered.connect(lambda: self.select_policy("10"))
         self.test_menu.addAction(self.test_24)
-        self.test_menu.addAction(self.test_16)
+        self.test_menu.addAction(self.test_10)
         self.menu.addMenu(self.test_menu)
 
         self.menu.addSeparator()
@@ -480,9 +480,9 @@ class Tray:
             act.setChecked(p == selected)
         # Fallback testing is hidden under Pengujian; still mark the forced mode.
         self.test_24.setCheckable(True)
-        self.test_16.setCheckable(True)
+        self.test_10.setCheckable(True)
         self.test_24.setChecked(selected == "24")
-        self.test_16.setChecked(selected == "16")
+        self.test_10.setChecked(selected == "10")
 
         can_switch = active and not self.hd_starting and not self.busy
         for act in self.mode_actions.values():

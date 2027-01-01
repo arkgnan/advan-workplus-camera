@@ -34,21 +34,21 @@ class ControllerTests(unittest.TestCase):
 
     def test_initial_modes_and_primary_pairs(self):
         self.assertEqual(kjhd.BRIGHT_MODES, ("hd25", "hd24"))
-        self.assertEqual(kjhd.DIM_MODES, ("hd15", "hd16"))
+        self.assertEqual(kjhd.DIM_MODES, ("hd15", "hd10"))
         self.assertEqual(kjhd.initial_mode_for("auto"), "hd25")
         self.assertEqual(kjhd.initial_mode_for("25"), "hd25")
         self.assertEqual(kjhd.initial_mode_for("24"), "hd24")
         self.assertEqual(kjhd.initial_mode_for("15"), "hd15")
-        self.assertEqual(kjhd.initial_mode_for("16"), "hd16")
+        self.assertEqual(kjhd.initial_mode_for("10"), "hd10")
         self.assertEqual(kjhd.ALTERNATE["hd25"], "hd24")
         self.assertEqual(kjhd.ALTERNATE["hd24"], "hd25")
-        self.assertEqual(kjhd.ALTERNATE["hd15"], "hd16")
-        self.assertEqual(kjhd.ALTERNATE["hd16"], "hd15")
+        self.assertEqual(kjhd.ALTERNATE["hd15"], "hd10")
+        self.assertEqual(kjhd.ALTERNATE["hd10"], "hd15")
 
     def test_dim_filter_lifts_midtones_with_highlight_weighting(self):
         dim_filter = kjhd.filter_for_mode("hd15")
         self.assertIn("gamma=1.55:gamma_weight=0.85", dim_filter)
-        self.assertEqual(kjhd.filter_for_mode("hd16"), dim_filter)
+        self.assertEqual(kjhd.filter_for_mode("hd10"), dim_filter)
         self.assertIn("gamma=1.45:gamma_weight=0.85", kjhd.filter_for_mode("hd25"))
 
     def test_denoise_and_red_midtones_scale_with_light_lane(self):
@@ -107,7 +107,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_fixed_policies_never_switch_by_luma(self):
         cases = (("25", "hd25", 10.0), ("24", "hd24", 10.0),
-                 ("15", "hd15", 250.0), ("16", "hd16", 250.0))
+                  ("15", "hd15", 250.0), ("10", "hd10", 250.0))
         for policy, mode, luma in cases:
             c = kjhd.ModeController(policy, mode, self.TH)
             switches, _ = feed(c, 0.0, 6.0, luma)
@@ -125,7 +125,7 @@ class ControllerTests(unittest.TestCase):
     def test_fallback_uses_rounding_target(self):
         # User-visible rounding: 14.9 == 15, 24.8 == 25, 23.89 == 24.
         for mode, fps in (("hd25", 24.9), ("hd25", 24.8), ("hd24", 23.89),
-                          ("hd15", 14.9), ("hd16", 15.95)):
+                           ("hd15", 14.9), ("hd10", 9.95)):
             self.assertIsNone(kjhd.fallback_reason(mode, fps, 6.0, False), (mode, fps))
         self.assertIsNone(kjhd.fallback_reason("hd25", 24.5, 6.0, False))
         self.assertIsNotNone(kjhd.fallback_reason("hd25", 24.49, 6.0, False))
@@ -133,7 +133,7 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNotNone(kjhd.fallback_reason("hd24", 23.49, 6.0, False))
         self.assertIsNone(kjhd.fallback_reason("hd15", 14.5, 6.0, False))
         self.assertIsNotNone(kjhd.fallback_reason("hd15", 14.49, 6.0, False))
-        self.assertIsNotNone(kjhd.fallback_reason("hd16", 15.49, 6.0, False))
+        self.assertIsNotNone(kjhd.fallback_reason("hd10", 9.49, 6.0, False))
 
     def test_fallback_predicate_guards_and_metrics(self):
         self.assertIsNone(kjhd.fallback_reason("hd25", 18.0, 2.0, False))   # too early
@@ -228,20 +228,27 @@ class ControllerTests(unittest.TestCase):
         # Dim switch uses the primary dim mode, not the bright fallback.
         switches, t = feed(c, 0.0, 6.0, 90.0)
         self.assertEqual([m for _, m in switches], ["hd15"])
-        # Dim fallback -> hd16, remembered for the next dim period.
-        self.assertEqual(c.fallback_candidate(10.0, 6.0)[0], "hd16")
-        c.mark_fallback("hd16")
-        c.current = "hd16"
-        self.assertEqual(c.dim_mode, "hd16")
+        # Dim fallback -> hd10, remembered for the next dim period.
+        self.assertEqual(c.fallback_candidate(10.0, 6.0)[0], "hd10")
+        c.mark_fallback("hd10")
+        c.current = "hd10"
+        self.assertEqual(c.dim_mode, "hd10")
         # Back to bright: returns to hd24 because bright fell back earlier.
         switches, _ = feed(c, t, t + 10.0, 200.0)
         self.assertEqual([m for _, m in switches], ["hd24"])
 
     def test_dim_fallback_target(self):
         c = kjhd.ModeController("auto", "hd15", self.TH)
-        self.assertEqual(c.fallback_candidate(10.0, 6.0)[0], "hd16")
-        c.mark_fallback("hd16")
-        self.assertEqual(c.dim_mode, "hd16")
+        self.assertEqual(c.fallback_candidate(10.0, 6.0)[0], "hd10")
+        c.mark_fallback("hd10")
+        self.assertEqual(c.dim_mode, "hd10")
+
+    def test_low_light_falls_back_to_ten_fps(self):
+        c = kjhd.ModeController("auto", "hd15", self.TH)
+        self.assertEqual(c.fallback_candidate(14.0, 6.0)[0], "hd10")
+        self.assertIsNone(c.fallback_candidate(15.0, 6.0))
+        self.assertEqual(kjhd.TARGET_FPS["hd10"], 10)
+        self.assertEqual(c.set_policy("10"), "hd10")
 
     def test_fixed_policy_falls_back_within_lane(self):
         c = kjhd.ModeController("24", "hd24", self.TH)
@@ -251,7 +258,7 @@ class ControllerTests(unittest.TestCase):
         switches, _ = feed(c, 0.0, 6.0, 10.0)
         self.assertEqual(switches, [])
         c2 = kjhd.ModeController("15", "hd15", self.TH)
-        self.assertEqual(c2.fallback_candidate(10.0, 6.0)[0], "hd16")
+        self.assertEqual(c2.fallback_candidate(10.0, 6.0)[0], "hd10")
 
     def test_set_policy_live(self):
         c = kjhd.ModeController("auto", "hd15", self.TH)
@@ -259,13 +266,13 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(c.set_policy("auto"), "hd15")  # auto keeps current lane
         self.assertEqual(c.set_policy("15"), "hd15")
         self.assertEqual(c.set_policy("24"), "hd24")
-        self.assertEqual(c.set_policy("16"), "hd16")
-        self.assertEqual(c.policy, "16")
+        self.assertEqual(c.set_policy("10"), "hd10")
+        self.assertEqual(c.policy, "10")
         self.assertEqual(c.set_policy("off"), "off")
         self.assertEqual(c.set_policy("auto"), "hd15")
         self.assertEqual(c.policy, "auto")
         # auto from a forced fallback returns to that lane's primary mode
-        c_fb = kjhd.ModeController("16", "hd16", self.TH)
+        c_fb = kjhd.ModeController("10", "hd10", self.TH)
         self.assertEqual(c_fb.set_policy("auto"), "hd15")
         c_fb2 = kjhd.ModeController("24", "hd24", self.TH)
         self.assertEqual(c_fb2.set_policy("auto"), "hd25")

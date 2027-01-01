@@ -10,7 +10,7 @@ from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 START_TIMEOUT = 3.0
-LOOKS = {"hd25": "bright", "hd24": "bright", "hd15": "dim", "hd16": "dim", "off": "off"}
+LOOKS = {"hd25": "bright", "hd24": "bright", "hd15": "dim", "hd10": "dim", "off": "off"}
 
 
 class EngineError(RuntimeError):
