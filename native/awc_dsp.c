@@ -20,6 +20,7 @@
 #define SKIN_BAND 2.0f
 #define STAT_W 64
 #define STAT_H 36
+#define FACE_MAX 0.5f
 
 typedef struct {
     float alpha_min;      /* weight of the new frame in still areas */
@@ -50,6 +51,7 @@ struct awc_state {
     int16_t weight_row[2][AWC_W];        /* horizontally expanded weights */
     float noise[BINS];
     float visible;
+    float face;
     uint8_t tone[TONE_SIZE];
     uint8_t ref[256];
     int16_t skin[256];                   /* Q8 red-correction weight by output luma */
@@ -90,6 +92,7 @@ void awc_reset(awc_state *s)
     s->have_history = s->have_rows = 0;
     s->lift = -1.0f;
     s->visible = 0.0f;
+    s->face = 0.0f;
     for (int i = 0; i < BINS; i++) s->noise[i] = 2.0f;
 }
 
@@ -127,6 +130,11 @@ static void build_tone(awc_state *s)
 /* ---- motion and noise -------------------------------------------------- */
 
 static float ramp(float v, float lo, float hi) { return clampf((v - lo) / (hi - lo), 0.0f, 1.0f); }
+
+static int is_skin(int y, int u, int v)
+{
+    return y > 30 && y < 245 && u >= 77 && u <= 127 && v >= 133 && v <= 173;
+}
 
 static void measure_blocks(awc_state *s, const awc_image *in)
 {
@@ -298,19 +306,29 @@ static void finish_row(uint8_t *restrict out, const uint8_t *restrict up,
 
 static float measure_stats(awc_state *s, awc_stats *st)
 {
-    float rows[STAT_H], centre = 0, linear = 0, res = 0, change = 0;
-    int n = 0;
+    float rows[STAT_H], res = 0, change = 0;
+    float centre = 0, linear = 0, skin_ref = 0, skin_linear = 0;
+    int n = 0, skin = 0, searched = 0;
     for (int y = 0; y < STAT_H; y++) {
-        const int16_t *h = s->hist_y[y * AWC_H / STAT_H];
-        int sum = 0;
+        int row = y * AWC_H / STAT_H, sum = 0;
+        int in_y = y >= STAT_H * 19 / 100 && y < STAT_H * 81 / 100;
+        int near_y = y >= STAT_H * 5 / 100 && y < STAT_H * 90 / 100;
         for (int x = 0; x < STAT_W; x++) {
-            int v = h[x * AWC_W / STAT_W] >> FRAC;
+            int col = x * AWC_W / STAT_W;
+            int v = s->hist_y[row][col] >> FRAC;
             sum += s->ref[v];
-            if (y >= STAT_H * 19 / 100 && y < STAT_H * 81 / 100
-                && x >= STAT_W / 4 && x < STAT_W * 3 / 4) {
+            if (in_y && x >= STAT_W / 4 && x < STAT_W * 3 / 4) {
                 centre += s->ref[v];
                 linear += v;
                 n++;
+            }
+            if (near_y && x >= STAT_W / 10 && x < STAT_W * 9 / 10) {
+                searched++;
+                if (is_skin(v, s->hist_u[row][col / 2] >> FRAC, s->hist_v[row][col / 2] >> FRAC)) {
+                    skin_ref += s->ref[v];
+                    skin_linear += v;
+                    skin++;
+                }
             }
         }
         rows[y] = (float)sum / STAT_W;
@@ -320,7 +338,16 @@ static float measure_stats(awc_state *s, awc_stats *st)
         res += t * t;
     }
     for (int y = 0; y < STAT_H; y++) change += fabsf(rows[y] - s->rows[y]);
-    st->luma = centre / n;
+    centre /= n;
+    linear /= n;
+    float share = (float)skin / searched;
+    float want = share > 0.60f ? 0.0f : FACE_MAX * ramp(share, 0.03f, 0.08f);
+    s->face += (want - s->face) * 0.05f;
+    if (skin) {
+        centre += (skin_ref / skin - centre) * s->face;
+        linear += (skin_linear / skin - linear) * s->face;
+    }
+    st->luma = centre;
     st->banding = sqrtf(res / (STAT_H - 4));
     st->motion = s->have_rows ? change / STAT_H : 0.0f;
     float noise = 0;
@@ -328,7 +355,7 @@ static float measure_stats(awc_state *s, awc_stats *st)
     st->noise = noise / BINS;
     memcpy(s->rows, rows, sizeof rows);
     s->have_rows = 1;
-    return linear / n / 255.0f;
+    return linear / 255.0f;
 }
 
 /* Noise at the subject's brightness, as the viewer sees it after the tone curve. */

@@ -146,6 +146,66 @@ static void test_visible_noise_tracks_noise(void)
     CHECK(high > low, "visible low %.2f high %.2f", low, high);
 }
 
+static float lift_for_skin_box(int skin_box)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_BRIGHT);
+    for (int f = 0; f < 80; f++) {
+        fill(200, 0);
+        if (skin_box) {
+            for (int y = 180; y < 540; y++) memset(Y + y * AWC_W + 480, 70, 320);
+            for (int y = 180; y < 540; y++) {
+                memset(U + y * AWC_CW + 240, 110, 160);
+                memset(V + y * AWC_CW + 240, 150, 160);
+            }
+        }
+        awc_process(s, &im, out, &st);
+    }
+    awc_destroy(s);
+    return st.lift;
+}
+
+static float luma_for_full_color(int skin_color)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_BRIGHT);
+    for (int f = 0; f < 80; f++) {
+        fill(100, 0);
+        if (skin_color) { memset(U, 110, sizeof U); memset(V, 150, sizeof V); }
+        awc_process(s, &im, out, &st);
+    }
+    awc_destroy(s);
+    return st.luma;
+}
+
+static void test_skin_metering_80_frames(void)
+{
+    float plain_lift = lift_for_skin_box(0);
+    float skin_lift = lift_for_skin_box(1);
+    CHECK(skin_lift > plain_lift, "plain lift %.3f skin lift %.3f", plain_lift, skin_lift);
+
+    float neutral_luma = luma_for_full_color(0);
+    float skin_luma = luma_for_full_color(1);
+    CHECK(fabsf(skin_luma - neutral_luma) <= 1.0f, "neutral %.1f skin %.1f", neutral_luma, skin_luma);
+
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_BRIGHT);
+    for (int f = 0; f < 80; f++) {
+        fill(90, 0);
+        awc_process(s, &im, out, &st);
+    }
+    float v = 1.03f * (90.0f / 255.0f - 0.5f) + 0.5f;
+    v = v <= 0.0f ? 0.0f : v * 0.15f + powf(v, 1.0f / 1.45f) * 0.85f;
+    CHECK(fabsf(st.luma - v * 255.0f) <= 1.0f, "no-skin %.1f expected %.1f", st.luma, v * 255.0f);
+    awc_destroy(s);
+}
+
 /* Red correction acts on shadows only, like the FFmpeg colorbalance setting. */
 static void test_red_correction_band(void)
 {
@@ -211,6 +271,7 @@ int main(void)
     test_motion_has_no_trail();
     test_stats_match_controller_scale();
     test_visible_noise_tracks_noise();
+    test_skin_metering_80_frames();
     test_red_correction_band();
     test_extremes_stay_in_range();
     test_jpeg(TJSAMP_422);
