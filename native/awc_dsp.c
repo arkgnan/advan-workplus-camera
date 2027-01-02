@@ -21,9 +21,9 @@
 #define STAT_W 64
 #define STAT_H 36
 #define FACE_MAX 0.5f
-#define LOCAL_STRENGTH 0.6f
-#define LOCAL_UP 0.35f    /* most extra brightening */
-#define LOCAL_DOWN 0.30f  /* most darkening of bright areas */
+#define LOCAL_STRENGTH 0.68f
+#define LOCAL_UP 0.42f    /* most extra brightening */
+#define LOCAL_DOWN 0.38f  /* most darkening of bright areas */
 #define LOCAL_RADIUS 6    /* blocks; two passes reach about 100 pixels */
 
 typedef struct {
@@ -43,7 +43,7 @@ typedef struct {
 static const look_params LOOKS[] = {
     [AWC_OFF]    = {1.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.0f,   0.0f,   0, 0, 1.00f, 1.00f},
     [AWC_BRIGHT] = {0.25f, 0.02f, 0.58f, 1.2f, 0.98f, 5.0f, -11.0f, 110, 2, 1.03f, 1.45f},
-    [AWC_DIM]    = {0.12f, 0.03f, 0.54f, 1.6f, 0.95f, 7.5f, -18.0f, 200, 0, 1.08f, 1.55f},
+    [AWC_DIM]    = {0.12f, 0.03f, 0.54f, 1.6f, 0.95f, 7.5f, -18.0f, 230, 0, 1.08f, 1.55f},
 };
 
 struct awc_state {
@@ -102,6 +102,16 @@ void awc_reset(awc_state *s)
     for (int i = 0; i < BINS; i++) s->noise[i] = 2.0f;
 }
 
+static void build_skin_curve(awc_state *s, float band)
+{
+    for (int i = 0; i < 256; i++) {
+        float l = i / 255.0f * band;
+        float w = clampf((l - 0.333f) * 4.0f + 0.5f, 0.0f, 1.0f)
+                * clampf((0.667f - l) * 4.0f + 0.5f, 0.0f, 1.0f);
+        s->skin[i] = (int16_t)(w * 256.0f + 0.5f);
+    }
+}
+
 void awc_set_look(awc_state *s, awc_look look)
 {
     const look_params *p = &LOOKS[look];
@@ -114,11 +124,8 @@ void awc_set_look(awc_state *s, awc_look look)
             v = v <= 0.0f ? 0.0f : v * 0.15f + powf(v, 1.0f / p->ref_gamma) * 0.85f;
         }
         s->ref[i] = (uint8_t)clampf(v * 255.0f + 0.5f, 0.0f, 255.0f);
-        float l = i / 255.0f * SKIN_BAND;
-        float w = clampf((l - 0.333f) * 4.0f + 0.5f, 0.0f, 1.0f)
-                * clampf((0.667f - l) * 4.0f + 0.5f, 0.0f, 1.0f);
-        s->skin[i] = (int16_t)(w * 256.0f + 0.5f);
     }
+    build_skin_curve(s, SKIN_BAND);
     s->settle = 20; /* frames in which the exposure change can arrive */
 }
 
@@ -163,7 +170,9 @@ static void build_local(awc_state *s, float mean)
         for (int x = 0; x < BW; x++) blur_line(&b[0][x], &a[0][x], BH, BW);
     }
     /* Do not brighten shadows that would only show noise. */
-    float up = LOCAL_UP * (1.0f - ramp(s->visible, 4.0f, 9.0f));
+    float strength = s->look == AWC_DIM ? 1.6f : LOCAL_STRENGTH;
+    float max_up = s->look == AWC_DIM ? 0.80f : LOCAL_UP;
+    float up = max_up * (1.0f - ramp(s->visible, 4.0f, 9.0f));
     float rate = s->have_local ? 0.2f : 1.0f;
     /* Refresh old gain after large motion so a vanished object leaves no tone ghost. */
     int moving = 0;
@@ -172,7 +181,7 @@ static void build_local(awc_state *s, float mean)
     if (moving > 16) rate = 1.0f;
     for (int y = 0; y < BH; y++)
         for (int x = 0; x < BW; x++) {
-            float e = LOCAL_STRENGTH * (mean - a[y][x]) / (mean + a[y][x] + 0.02f);
+            float e = strength * (mean - a[y][x]) / (mean + a[y][x] + 0.02f);
             s->local[y][x] += (clampf(e, -LOCAL_DOWN, up) - s->local[y][x]) * rate;
         }
     s->have_local = 1;
@@ -349,6 +358,8 @@ static void local_row(uint8_t *restrict luma, const int16_t *restrict gain)
     }
 }
 
+static int is_skin(int y, int u, int v);
+
 /* Sharpen luma, colour-correct chroma, pack YUYV. */
 static void finish_row(uint8_t *restrict out, const uint8_t *restrict up,
                        const uint8_t *restrict mid, const uint8_t *restrict down,
@@ -465,7 +476,7 @@ static float visible_noise(const awc_state *s, float mean, float black)
 
 void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *stats)
 {
-    const look_params q = adapt(s), *p = &q;
+    look_params q = adapt(s), *p = &q;
     int vs = in->chroma_vshift, ch = AWC_H >> vs;
 #define YROW(r) (in->y + (size_t)clampi((r), AWC_H) * in->y_stride)
 #define CROW(pl, r) (in->pl + (size_t)clampi((r), ch) * in->c_stride)
@@ -506,6 +517,18 @@ void awc_process(awc_state *s, const awc_image *in, uint8_t *yuyv, awc_stats *st
     }
 
     float mean = measure_stats(s, stats);
+    if (s->look == AWC_DIM) {
+        /* In a dark, backlit scene, soften the lift and move red correction
+         * onto face midtones; keep the lit low-light look nearly unchanged. */
+        float dark = 1.0f - ramp(stats->luma, 118.0f, 130.0f);
+        p->target -= 0.045f * dark;
+        p->shift_v += 18.0f * dark;
+        build_skin_curve(s, SKIN_BAND - 0.70f * dark);
+    } else if (s->look == AWC_BRIGHT) {
+        /* Lift dark backlit scenes without changing the well-lit endpoint. */
+        float dark = 1.0f - ramp(stats->luma, 80.0f, 90.0f);
+        p->max_lift += 0.45f * dark;
+    }
     float want = awc_lift_for((mean - p->black) / (1.0f - p->black), p->target, p->max_lift);
     /* Follow exposure promptly during transitions; avoid pumping afterward. */
     float rate = s->settle > 0 ? 0.35f : 0.05f;

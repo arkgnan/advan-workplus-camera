@@ -56,6 +56,32 @@ static void test_tone(void)
     CHECK(awc_lift_for(0, 0.5f, 1.6f) == 1.6f, "lift is limited");
 }
 
+static void test_scene_aware_tone_targets(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_DIM);
+    for (int f = 0; f < 40; f++) {
+        fill(85, 0);
+        awc_process(s, &im, out, &st);
+    }
+    float fixed_dim = awc_lift_for((85.0f / 255.0f - 0.03f) / 0.97f, 0.54f, 1.6f);
+    CHECK(st.luma < 118.0f && st.lift < fixed_dim - 0.02f,
+          "dark dim scene luma %.1f lift %.3f fixed %.3f", st.luma, st.lift, fixed_dim);
+    awc_destroy(s);
+
+    s = awc_create();
+    awc_set_look(s, AWC_BRIGHT);
+    for (int f = 0; f < 40; f++) {
+        fill(60, 0);
+        awc_process(s, &im, out, &st);
+    }
+    CHECK(st.luma < 90.0f && st.lift > 1.2f,
+          "dark bright scene luma %.1f lift %.3f", st.luma, st.lift);
+    awc_destroy(s);
+}
+
 static void test_local_tone(void)
 {
     awc_state *s = awc_create();
@@ -96,6 +122,31 @@ static void test_local_tone(void)
         if (out[i] > hi) hi = out[i];
     }
     CHECK(hi - lo <= 1, "flat frame range %d..%d", lo, hi);
+    awc_destroy(s);
+}
+
+static void test_dim_local_tone_lifts_shadows_without_lifting_highlights(void)
+{
+    awc_state *s = awc_create();
+    awc_stats st;
+    awc_image im = image();
+    awc_set_look(s, AWC_DIM);
+    fill(40, 0);
+    for (int y = 0; y < AWC_H; y++)
+        memset(Y + y * AWC_W + AWC_W / 2, 200, AWC_W / 2);
+    awc_process(s, &im, out, &st);
+    double shadow = 0, highlight = 0;
+    for (int y = 300; y < 400; y++)
+        for (int x = 100; x < 500; x++) {
+            shadow += out[2 * (y * AWC_W + x)];
+            highlight += out[2 * (y * AWC_W + x + 680)];
+        }
+    float global_shadow = 16 + 219 * awc_tone((40.0f / 255.0f - 0.03f) / 0.97f, st.lift);
+    float global_highlight = 16 + 219 * awc_tone((200.0f / 255.0f - 0.03f) / 0.97f, st.lift);
+    CHECK(shadow / 40000 > global_shadow + 2,
+          "dim shadow %.2f should exceed global %.2f", shadow / 40000, global_shadow);
+    CHECK(highlight / 40000 <= global_highlight + 2,
+          "highlight %.2f should not exceed global %.2f", highlight / 40000, global_highlight);
     awc_destroy(s);
 }
 
@@ -360,7 +411,9 @@ static void test_jpeg(int sub)
 int main(void)
 {
     test_tone();
+    test_scene_aware_tone_targets();
     test_local_tone();
+    test_dim_local_tone_lifts_shadows_without_lifting_highlights();
     test_off_only_converts_range();
     test_still_noise_is_reduced();
     test_motion_has_no_trail();
